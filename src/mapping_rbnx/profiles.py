@@ -154,12 +154,39 @@ def select_rtabmap_inputs(
     return selected
 
 
+# Deploy-selected payload retention policy. "full" is the default and an empty
+# overlay: the switch only ever ADDS a lightweighting policy on top of the
+# deploy's params_file. Inline rtabmap_params still wins key by key, which is
+# how a lean map that must be continued incrementally restores BinDataKept.
+PAYLOAD_PROFILES: dict[str, dict[str, object]] = {
+    "full": {},
+    "lean": {
+        "Mem/ImageKept": False,
+        "Mem/BinDataKept": False,
+        "Mem/RawDescriptorsKept": False,
+        "Kp/MaxFeatures": 300,
+    },
+}
+
+
+def resolve_payload_profile(value: object | None) -> dict[str, object]:
+    """Return the RTAB-Map overlay for a deploy's payload retention policy."""
+    name = str(value or "full").strip().lower()
+    if name not in PAYLOAD_PROFILES:
+        raise RuntimeError(
+            f"unknown payload_profile {name!r}; "
+            f"options: {sorted(PAYLOAD_PROFILES)}"
+        )
+    return dict(PAYLOAD_PROFILES[name])
+
+
 def resolve_rtabmap_overrides(
     raw: object | None,
     legacy_profile: str = "",
     params_file: object | None = None,
+    payload_profile: object | None = None,
 ) -> dict[str, object]:
-    """Merge legacy compatibility, deploy YAML, then inline overrides."""
+    """Merge legacy compatibility, deploy YAML, payload policy, inline overrides."""
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -175,6 +202,7 @@ def resolve_rtabmap_overrides(
         )
     normalized: dict[str, object] = dict(legacy_profiles.get(legacy_profile, {}))
     normalized.update(load_deployment_params_file(params_file))
+    normalized.update(resolve_payload_profile(payload_profile))
     normalized.update(validate_scalar_params(raw, "rtabmap_params"))
     return normalized
 

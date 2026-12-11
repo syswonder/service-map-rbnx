@@ -199,7 +199,25 @@ properties:
       the upstream config/rtabmap_params.template.yaml into the deploy repository
       as a starting point; the upstream template is never loaded at runtime.
       Values from this file override the launch defaults and are in turn
-      overridden by rtabmap_params.
+      overridden by payload_profile and rtabmap_params.
+
+  payload_profile:
+    type: string
+    x-group: RTAB-Map
+    default: full
+    enum: [full, lean]
+    description: >-
+      Only for the rtabmap backend. Payload retention policy for RTAB-Map
+      nodes. full is the default and applies no overlay: retention comes from
+      params_file and rtabmap_params, and a saved map can be extended
+      incrementally. lean forces image, raw-descriptor and grid payloads off
+      (Mem/ImageKept, Mem/BinDataKept, Mem/RawDescriptorsKept) and caps
+      Kp/MaxFeatures at 300 to minimize database size, memory per node and
+      processing time; a map built this way cannot rebuild occupied cells
+      from its database. Individual keys can still be restored through
+      rtabmap_params, which is applied last: set Mem/BinDataKept=true there
+      when a lean map must be continued incrementally. The overlay is applied
+      after params_file and before rtabmap_params.
 
   rtabmap_params:
     type: object

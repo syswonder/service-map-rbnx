@@ -290,15 +290,38 @@ service:
 Copy [the parameter template](config/rtabmap_params.template.yaml) into the
 **robot deployment repository** at `config/rtabmap_params.yaml` before building,
 and adjust dimensions for the robot. `params_file` is relative to the deployment
-manifest; inline `rtabmap_params` overrides it. The upstream template is not
-loaded automatically. Deskew requires lidar3d per-point timestamps; omit it for
-2D/RGB-D or clouds without them. With external odometry it uses odom TF.
+manifest; `payload_profile` and inline `rtabmap_params` override it. The
+upstream template is not loaded automatically. Deskew requires lidar3d
+per-point timestamps; omit it for 2D/RGB-D or clouds without them. With
+external odometry it uses odom TF.
 
 For 2D lidar, replace `lidar3d` with `lidar2d` or `scan_converter`. For RGB-D,
 bind both `rgb` and `depth`; set `occupancy_sources: [depth]` or `[lidar, depth]`
 according to the resolved inputs. Without bound odometry RTAB-Map uses internal
 odometry. `localizer`, checkpoints and regional rebuilding described above
 are slam_toolbox features; RTAB-Map localizes against its own database.
+
+### Payload retention
+
+`payload_profile` selects how much per-node payload RTAB-Map keeps:
+
+| value | effect |
+|---|---|
+| `full` (default) | no overlay; retention comes from `params_file` and `rtabmap_params`, and a saved map can be extended incrementally |
+| `lean` | forces `Mem/ImageKept`, `Mem/BinDataKept` and `Mem/RawDescriptorsKept` off and caps `Kp/MaxFeatures` at 300; smaller database and faster mapping, but old occupied cells cannot be rebuilt from the database |
+
+The overlay is applied after `params_file` and before `rtabmap_params`, so a
+single key can be restored per deployment. To continue a lean map
+incrementally, keep the payload switch and re-enable the grid payload inline:
+
+```yaml
+      payload_profile: lean
+      rtabmap_params:
+        Mem/BinDataKept: true
+```
+
+`full` does not force the keys back on: remove any lean values copied into
+`params_file`.
 
 ### Map, save and localize
 

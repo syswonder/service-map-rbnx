@@ -397,6 +397,98 @@ class RtabmapConfigurationTest(unittest.TestCase):
         self.assertIn("target_action=rtabmap_node", source)
         self.assertIn('Shutdown(reason="RTAB-Map engine exited")', source)
 
+    def test_payload_profile_full_is_a_noop(self):
+        profiles = load_profiles()
+        inline = {"Grid/RangeMin": 0.20}
+        self.assertEqual(
+            profiles.resolve_rtabmap_overrides(
+                inline, payload_profile="full"
+            ),
+            inline,
+        )
+        self.assertEqual(profiles.resolve_rtabmap_overrides(inline), inline)
+
+    def test_payload_profile_lean_applies_all_keys(self):
+        profiles = load_profiles()
+        values = profiles.resolve_rtabmap_overrides(
+            {}, payload_profile="lean"
+        )
+        self.assertEqual(
+            values,
+            {
+                "Mem/ImageKept": False,
+                "Mem/BinDataKept": False,
+                "Mem/RawDescriptorsKept": False,
+                "Kp/MaxFeatures": 300,
+            },
+        )
+
+    def test_payload_profile_lean_overrides_params_file(self):
+        profiles = load_profiles()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config" / "rtabmap.yaml"
+            path.parent.mkdir()
+            path.write_text(
+                "Grid/RangeMin: 0.25\n"
+                "Mem/BinDataKept: true\n"
+                "Kp/MaxFeatures: 500\n",
+                encoding="utf-8",
+            )
+            old = os.environ.get("RBNX_INVOCATION_CWD")
+            os.environ["RBNX_INVOCATION_CWD"] = directory
+            try:
+                values = profiles.resolve_rtabmap_overrides(
+                    {},
+                    params_file="config/rtabmap.yaml",
+                    payload_profile="lean",
+                )
+            finally:
+                if old is None:
+                    os.environ.pop("RBNX_INVOCATION_CWD", None)
+                else:
+                    os.environ["RBNX_INVOCATION_CWD"] = old
+        self.assertEqual(values["Grid/RangeMin"], 0.25)
+        self.assertIs(values["Mem/BinDataKept"], False)
+        self.assertEqual(values["Kp/MaxFeatures"], 300)
+
+    def test_inline_override_wins_over_payload_profile(self):
+        profiles = load_profiles()
+        values = profiles.resolve_rtabmap_overrides(
+            {"Kp/MaxFeatures": 400}, payload_profile="lean"
+        )
+        self.assertEqual(values["Kp/MaxFeatures"], 400)
+        self.assertIs(values["Mem/BinDataKept"], False)
+
+    def test_inline_restores_bin_data_for_incremental(self):
+        profiles = load_profiles()
+        values = profiles.resolve_rtabmap_overrides(
+            {"Mem/BinDataKept": True}, payload_profile="lean"
+        )
+        self.assertIs(values["Mem/BinDataKept"], True)
+        self.assertIs(values["Mem/RawDescriptorsKept"], False)
+
+    def test_unknown_payload_profile_fails_loudly(self):
+        profiles = load_profiles()
+        with self.assertRaisesRegex(RuntimeError, "unknown payload_profile"):
+            profiles.resolve_rtabmap_overrides(
+                {}, payload_profile="lean-grid"
+            )
+
+    def test_atlas_bridge_passes_payload_profile(self):
+        source = (ROOT / "src" / "mapping_rbnx" / "atlas_bridge.py").read_text()
+        self.assertIn(
+            'payload_profile = cfg.get("payload_profile")', source
+        )
+        self.assertIn(
+            "raw, legacy_profile, params_file, payload_profile", source
+        )
+
+    def test_config_spec_documents_payload_profile(self):
+        text = (ROOT / "config.spec").read_text()
+        self.assertIn("payload_profile:", text)
+        self.assertIn("enum: [full, lean]", text)
+        self.assertIn("Mem/BinDataKept=true", text)
+
 
 if __name__ == "__main__":
     unittest.main()

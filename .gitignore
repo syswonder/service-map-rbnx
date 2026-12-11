@@ -41,3 +41,6 @@ Thumbs.db
 /maps/
 # Runtime graph checkpoint history (the default sits alongside maps/).
 slam-checkpoints/
+
+# Built by scripts/build_mapping_autotrim.sh on the build target.
+scripts/libmapping_autotrim.so

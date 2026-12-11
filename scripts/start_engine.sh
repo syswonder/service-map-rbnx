@@ -18,6 +18,10 @@
 # /tmp/<algo>_resolved.yaml with discovered topic names.
 set -eo pipefail
 
+# Package scripts dir: /mapping/scripts in the container, <pkg>/scripts in
+# native mode. Both paths contain the build-time autotrim library.
+ENGINE_DIR="$(cd "$(dirname "$0")" && pwd)"
+
 ALGO="${MAPPING_ALGO:-rtabmap}"
 RESOLVED="/tmp/${ALGO}_resolved.yaml"
 ENGINE_PID_FILE="${MAPPING_ENGINE_PID_FILE:-/tmp/mapping_engine_pid}"
@@ -128,6 +132,19 @@ case "$ALGO" in
         OVERRIDES_ARG=()
         [ -n "$RTABMAP_OVERRIDES_FILE" ] && OVERRIDES_ARG=(rtabmap_overrides_file:="$RTABMAP_OVERRIDES_FILE")
         echo "[start_engine] rtabmap scan2d=$SCAN_TOPIC scan3d=$SCAN_CLOUD_TOPIC odom=$ODOM_TOPIC rgb=$RGB_TOPIC depth=$DEPTH_TOPIC imu=$IMU_TOPIC deskew=$DESKEW_LIDAR base=$BASE_FRAME odomf=$ODOM_FRAME use_sim_time=$USE_SIM_TIME viz=$ENABLE_VIZ"
+        # Bounded Working Memory moves old signatures to SQLite, but glibc
+        # keeps the freed pages in its arenas, so RSS/PSS still climbs with
+        # node count. Preload a tiny library that calls malloc_trim(0) inside
+        # the rtabmap process; its constructor only arms when comm==rtabmap,
+        # so ros2 launch/python children are unaffected. scripts/build.sh
+        # compiles it for the target during the package build.
+        AUTOTRIM_LIB="${MAPPING_AUTOTRIM_LIB:-$ENGINE_DIR/libmapping_autotrim.so}"
+        if [ "${MAPPING_AUTOTRIM:-true}" = "true" ] && [ -f "$AUTOTRIM_LIB" ]; then
+            export LD_PRELOAD="$AUTOTRIM_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
+            export AUTOTRIM_ONLY=rtabmap
+            export AUTOTRIM_INTERVAL_S="${MAPPING_AUTOTRIM_INTERVAL_S:-30}"
+            echo "[start_engine] autotrim: $AUTOTRIM_LIB every ${AUTOTRIM_INTERVAL_S}s"
+        fi
         # Run launch in the background so a sidecar can scrape
         # rtabmap_slam's actual --params-file path (the temp file ros2
         # launch generated, e.g. /tmp/launch_params_xxxxxx) plus its

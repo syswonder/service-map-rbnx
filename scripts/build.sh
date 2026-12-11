@@ -110,6 +110,13 @@ case "$TARGET" in
         fi
         echo "[build] docker build -f $DF -t $IMG"
         docker build "${DOCKER_BUILD_FLAGS[@]}" -f "$DF" -t "$IMG" docker/
+        # Build the RTAB-Map heap-trim preload library in the target image,
+        # so the .so matches the target architecture and glibc. The output
+        # lands on the host bind mount at /mapping/scripts and is gitignored.
+        echo "[build] build mapping_autotrim.so in $IMG"
+        docker run --rm --entrypoint bash --user "$(id -u):$(id -g)" \
+            -v "$PKG":/mapping "$IMG" -lc \
+            'bash /mapping/scripts/build_mapping_autotrim.sh'
         # Graph checkpoints do not need a live map_saver or a paused engine.
         # Build their cold-load verifier against this image's actual ABI.
         docker run --rm --entrypoint bash --user "$(id -u):$(id -g)" \
@@ -162,6 +169,9 @@ case "$TARGET" in
         fi
         [[ "$missing" == "1" ]] && exit 1
         echo "[build] host rtabmap OK ($(ros2 pkg prefix rtabmap_slam))"
+        # Native runs start_engine.sh directly on the host, so compile the
+        # preload helper there too.
+        bash "$PKG/scripts/build_mapping_autotrim.sh"
         if ros2 pkg prefix slam_toolbox >/dev/null 2>&1; then
             bash "$PKG/scripts/build_slam_graph_tool.sh"
         fi

@@ -300,6 +300,25 @@ according to the resolved inputs. Without bound odometry RTAB-Map uses internal
 odometry. `localizer`, checkpoints and regional rebuilding described above
 are slam_toolbox features; RTAB-Map localizes against its own database.
 
+### Heap trimming
+
+`scripts/build.sh` compiles `scripts/libmapping_autotrim.so` for the target
+(inside the image for docker targets, on the host for jetson-native).
+`start_engine.sh` preloads it into the rtabmap process by default. The
+constructor only arms when `/proc/self/comm` is `rtabmap`, so the
+`ros2 launch`/Python children inherit the preload but stay inert; a detached
+thread calls `malloc_trim(0)` every 30 s.
+
+RTAB-Map's `MemoryThr` moves old signatures to SQLite but leaves the freed C++
+objects in glibc arenas. On Orin NX a bounded run without the trim plateaued
+near 625 MiB; with it a 30-minute run held ~436-458 MiB, and one explicit trim
+call returned ~161 MiB. It only returns free pages: the working-memory payload
+still sets the floor, and the database size is unchanged.
+
+Set `MAPPING_AUTOTRIM=false` to disable it, `MAPPING_AUTOTRIM_INTERVAL_S` to
+change the period, or `MAPPING_AUTOTRIM_LIB` to point at another build. The
+`.so` is a build artifact and is not committed.
+
 ### Map, save and localize
 
 1. Start in `map_mode: mapping` (default). Each start creates a fresh runtime database. Drive the area and save as a new map ID.

@@ -7,8 +7,9 @@
 # whatever sim/robot container is publishing the sensor topics.
 #
 # Algorithms shipped (selected via manifest config.algo):
-#   rtabmap   — default. 2D lidar + RGBD fusion. Fully apt-installable
-#               (ros-humble-rtabmap-ros), no extra colcon build. nav2's
+#   rtabmap   — default. 2D lidar + RGBD fusion. Installed from apt
+#               (ros-humble-rtabmap-ros); one library, rtabmap_util, is
+#               rebuilt with a patch below. nav2's
 #               amcl + map_server provide localization on a saved grid,
 #               including global relocalization with no prior pose.
 #   dlio      — Direct LiDAR-Inertial Odometry. Real-robot 3D Livox
@@ -89,6 +90,20 @@ RUN set -eux; \
     rm /etc/apt/sources.list.d/ros2-testing.sources; \
     rm -rf /var/lib/apt/lists/*; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ros-humble-tf2-ros)" ge 0.25.24
+
+# rtabmap_ros keeps the local grid of every node while a map topic has a
+# subscriber, including nodes Rtabmap/MemoryThr moved to Long-Term Memory, so
+# the cache has no bound. Remove this step once the apt package evicts them.
+COPY rtabmap_ros-evict-local-grids.patch /tmp/
+RUN set -eux; \
+    version="$(dpkg-query -W -f='${Version}' ros-humble-rtabmap-util | cut -d- -f1)"; \
+    git clone --depth 1 --branch "${version}-humble" https://github.com/introlab/rtabmap_ros /tmp/rtabmap_ros; \
+    git -C /tmp/rtabmap_ros rev-parse HEAD; \
+    git -C /tmp/rtabmap_ros apply /tmp/rtabmap_ros-evict-local-grids.patch; \
+    bash -c 'source /opt/ros/humble/setup.bash && cd /tmp/rtabmap_ros \
+        && colcon build --packages-select rtabmap_util --cmake-args -DCMAKE_BUILD_TYPE=Release'; \
+    cp /tmp/rtabmap_ros/install/rtabmap_util/lib/librtabmap_util.so /opt/ros/humble/lib/librtabmap_util.so; \
+    rm -rf /tmp/rtabmap_ros /tmp/rtabmap_ros-evict-local-grids.patch
 
 RUN pip install --no-cache-dir \
         grpcio==1.80.0 \

@@ -79,6 +79,12 @@ compile against the running engine's Karto/Boost ABI on the target architecture.
 The package build compiles these tools when slam_toolbox is installed. See
 [native localization implementation](native/slam_localization/README.md).
 
+The x86 image rebuilds `rtabmap_util` with
+`docker/rtabmap_ros-evict-local-grids.patch`, which drops the cached local grids
+of nodes that `Rtabmap/MemoryThr` moved to Long-Term Memory. The Jetson native
+target runs the host's `ros-humble-rtabmap-ros` without the patch: there the
+cache grows with the map for as long as a map topic has a subscriber.
+
 ### 3. Build, boot and check
 
 Add one of the algorithm configurations below to the robot's existing

@@ -417,6 +417,7 @@ surface; [config.spec](config.spec) is the full deployment configuration referen
 - [Tests](tests/README.md): Python/JavaScript test commands and native CTest entry point.
 
 - [Grid editing](docs/grid-editor.md): revisions, import/export and memory/request limits.
+- [RTAB-Map cost profiling](docs/rtabmap-profiling.md): replay a saved map and record per-stage time and memory as it grows.
 - [Global-localization benchmarks](BENCHMARK.md): datasets and offline evaluation.
 - Code: [map operations](src/mapping_rbnx/map_ops.py), [Web API](src/mapping_rbnx/webui.py), [engine launches](launch), [build/start scripts](scripts).
 

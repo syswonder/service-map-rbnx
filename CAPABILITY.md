@@ -4,6 +4,8 @@ description: SLAM mapping — turns robot sensor streams into a live 2D occupanc
 
 # mapping_rbnx — capability surface
 
+For deployment and operator workflows, start with the [English README](README.md) or [中文 README](README.zh-CN.md). [config.spec](config.spec) defines deployment fields.
+
 SLAM mapping service. Turns wheeled/legged-robot sensor streams into a live
 2D occupancy grid, a 3D point cloud, and a SLAM-corrected pose, all under a
 fixed, algorithm-agnostic contract surface. Persists named maps so a robot
@@ -25,7 +27,8 @@ which engine runs — they only bind the `robonix/service/map/*` contracts.
 | `robonix/service/map/save_map` | grpc + mcp | `map_id, note → ok, map_id, detail` | snapshot the live map under a stable id |
 | `robonix/service/map/list_maps` | grpc + mcp | `→ ok, detail, maps_json` | list saved map metadata by map id; artifacts remain opaque |
 | `robonix/service/map/get_pose_candidates` | grpc + mcp | `→ ok, detail, map_id, generation, needs_selection, candidates_json` | slam_toolbox cached run Top-K while awaiting an initial pose |
-| `robonix/service/map/load_map` | grpc + mcp | `map_id, mode, [x,y,theta] → ok` | switch onto a saved map (localization / mapping) |
+| `robonix/service/map/load_map` | grpc + mcp | `map_id, mode, [x,y,theta] → ok` | load for localization; slam_toolbox also supports verified continuation with mode=mapping |
+| `robonix/service/map/switch_mode` | grpc + mcp | `mode → ok, detail` | engine-specific mapping/localization transition; see README |
 | `robonix/service/map/pose_estimate` | grpc + mcp | `x, y, theta → ok` | seed a pose so localization re-converges |
 
 `get_pose_candidates` is defined in this package at
@@ -51,10 +54,10 @@ Atlas provider.
 | `imu` | `robonix/primitive/imu/imu` | IMU (lio engines) |
 | `depth` | `robonix/primitive/camera/depth` | depth image |
 | `rgb` | `robonix/primitive/camera/rgb` | rgb image |
-| `odom` | `robonix/primitive/chassis/odom` | wheel/external odom (else rtabmap runs its own icp_odometry) |
+| `odom` | `robonix/primitive/chassis/odom` | external odom; slam_toolbox requires odom TF, RTAB-Map can use internal odometry |
+| `scan_converter` | `robonix/service/lidar/scan_converter/scan` | projected LaserScan, alternative to lidar2d |
 
-If a sensor isn't on atlas yet when INIT lands, the launch disables that
-subscription rather than blocking.
+Make required providers available before INIT and check resolved inputs. Required sensor-policy validation can fail initialization; a missing required scan cannot produce a usable slam_toolbox session.
 
 ## Config (`config:` block → `Driver(CMD_INIT, config_json)`)
 
@@ -114,7 +117,9 @@ keys its semantic objects to.
   coverage, then checkpoint the live spatial artifact under `map_id`. The
   provider may use RTAB-Map internally, but callers treat the artifact as opaque.
   Non-destructive — mapping continues.
-- **load_map** `(map_id, mode, [x,y,theta])` → `(ok, detail)`. Switch onto a
+- **load_map** `(map_id, mode, [x,y,theta])` → `(ok, detail)`. For slam_toolbox,
+  `mode=mapping` starts verified incremental mapping from the saved graph.
+  RTAB-Map coerces this operation to localization. Otherwise switch onto a
   saved map in localization mode through a private runtime copy, keeping the
   published artifact immutable and its map frame stable across runs. Pass
   `has_initial_pose` + `x,y,theta` to seed convergence.
@@ -126,8 +131,10 @@ compatible) makes `load_map` serve the saved occupancy grid through
 relocalizes against its own database and ignores `localizer`). The difference
 that matters:
 **`load_map` without an initial pose then triggers global localization** — the
-filter scatters particles over the whole free space and converges as the robot
-drives, instead of requiring an operator to supply a pose first. Cost is CPU
+service first matches a live scan against the saved grid, then uses the particle
+filter and candidate/operator confirmation when needed. Multiple live scans verify
+the recovered pose before engine handover. The filter has `tf_broadcast: false`
+and is stopped after handover; the SLAM engine owns the public `map → odom`. Cost is CPU
 only: 500-2000 particles, tens of MB, no database, no GPU.
 
 - **get_pose_candidates** `()` → `(ok, detail, map_id, generation,
@@ -167,21 +174,25 @@ maps/lab_3f/
   occupancy.pgm    nav2 map_server image (0=occ, 254=free, 205=unknown)
   occupancy.yaml   nav2 map_server metadata
   occupancy.png    same image, double-click to preview offline
-  cloud.pcd        fused 3D cloud
+  cloud.pcd        fused 3D cloud, where supported by the backend/input
   meta.yaml        map_id, engine, saved_at, frame_id, resolution, size, origin
 ```
 
-Only the graph file differs between engines; everything else in the directory
-has the same name and meaning, so consumers do not branch on the engine.
+Graph artifacts differ by engine; occupancy artifacts use common names. A 3D
+cloud is available only where the backend/input supports it. Consumers resolve
+capabilities rather than choosing engine-specific artifact paths.
 `meta.yaml` records which engine wrote the map (`engine:`), `list_maps` reports
 it per map, and `load_map` refuses a map built by another engine, naming both
 sides. Maps saved before the field existed hold an `rtabmap.db` and are read as
 `rtabmap`.
 
-- **`map_mode: mapping`** always builds a fresh private runtime database.
-  Call `save_map(map_id)` to atomically publish an immutable spatial artifact.
-- **`map_mode: localization`** requires `map_id`; mapping copies the saved db
-  to a private runtime DB, then re-localizes against that copy. The saved
+- **`map_mode: mapping`** starts fresh by default. RTAB-Map creates a fresh
+  private runtime database. slam_toolbox can instead continue a saved graph with
+  `mapping_base_map_id`, after verified initial localization.
+  Call `save_map(map_id)` to publish a new immutable spatial artifact.
+- **`map_mode: localization`** requires `map_id`; RTAB-Map copies the saved db
+  to a private runtime DB, while slam_toolbox uses its verified initialization
+  and graph handover workflow. The saved
   artifact and its map-frame origin remain unchanged across restarts.
 - Omit `map_id` for normal fresh mapping. Set it only when intentionally
   booting directly into localization of a previously saved map.
@@ -204,7 +215,6 @@ Selected by the deploy entry's `manifest:` field (see the package manifests):
 - **No path planning / navigation** — that's `nav` (simple_nav / nav2_wrapper),
   which consumes this map.
 - **No semantic labels** — that's `scene`; this is the spatial substrate.
-- **No multi-map merge / global relocalization across maps** — one `map_id`
-  per session.
+- **No automatic map selection / multi-map merge** — global initialization searches within the selected saved map.
 - **`fastlio2` is broken (drift)** — kept reachable for repro only; use
   `rtabmap` (or `dlio` for a 3D Livox real-robot path).

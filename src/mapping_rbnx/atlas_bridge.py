@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -136,6 +137,12 @@ def _resolve_persistence(cfg: dict) -> dict[str, str]:
             f"map_mode={mode!r} invalid — must be one of {list(_VALID_MODES)}"
         )
     reset = _truthy(cfg.get("reset_map", False))
+    base_id = str(cfg.get("mapping_base_map_id") or "").strip()
+    if algo == "slam_toolbox" and mode == "mapping" and base_id:
+        if reset or base_id in {".", ".."} or _sanitize_map_id(base_id) != base_id:
+            raise RuntimeError("mapping_base_map_id requires a valid saved map and reset_map=false")
+        result = _resolve_persistence({**cfg, "mapping_base_map_id": "", "map_mode": "localization", "map_id": base_id})
+        return {**result, "resume_mapping": "true"}
     if mode == "localization":
         if not map_id:
             raise RuntimeError("map_mode=localization requires a saved map_id")
@@ -197,7 +204,7 @@ def _resolve_persistence(cfg: dict) -> dict[str, str]:
 _STARTUP_LOAD_THREAD: Optional[threading.Thread] = None
 
 
-def _begin_startup_localization(map_id: str) -> None:
+def _begin_startup_localization(map_id: str, target_mode="localization") -> None:
     """Restore a validated non-RTABMap artifact after CMD_INIT returns.
 
     RTAB-Map consumes its runtime database directly from launch arguments.
@@ -212,7 +219,7 @@ def _begin_startup_localization(map_id: str) -> None:
 
     def restore() -> None:
         try:
-            out = map_ops.load_map_impl(map_id, "localization")
+            out = map_ops.load_map_impl(map_id, target_mode)
             if out.get("ok"):
                 log.info("startup localization: %s", out.get("detail", "started"))
             else:
@@ -242,11 +249,24 @@ def _write_rtabmap_overrides(cfg: dict, resolved: dict[str, str]) -> str:
     raw = cfg.get("rtabmap_params")
     params_file = cfg.get("params_file")
     occupancy_sources = cfg.get("occupancy_sources")
-    if raw is None and not params_file and occupancy_sources is None and not legacy_profile:
+    payload_profile = cfg.get("payload_profile")
+    if (
+        raw is None
+        and not params_file
+        and occupancy_sources is None
+        and not legacy_profile
+        and str(payload_profile or "full").strip().lower() == "full"
+    ):
         return ""
     if legacy_profile and params_file:
         log.warning("config.params_file overrides deprecated rtabmap_profile values")
-    normalized = resolve_rtabmap_overrides(raw, legacy_profile, params_file)
+    log.info(
+        "RTAB-Map payload_profile=%s",
+        str(payload_profile or "full").strip().lower(),
+    )
+    normalized = resolve_rtabmap_overrides(
+        raw, legacy_profile, params_file, payload_profile
+    )
     if occupancy_sources is not None:
         conflicting = {"Grid/Sensor", "Grid/FromDepth"} & normalized.keys()
         if conflicting:
@@ -303,11 +323,10 @@ _EXPORTED_CONTRACTS: tuple[str, ...] = (
 # algo rather than silently exporting fewer caps.
 _ALGO_TOPIC_BINDINGS: dict[str, dict[str, str]] = {
     "rtabmap": {
-        # 2D OccupancyGrid on /map (lidar + depth fusion); 3D fused
-        # cloud on /rtabmap/cloud_map (useful for scene's table/chair
-        # occlusion layer).
+        # 2D OccupancyGrid on /map (lidar + depth fusion). The launch publishes
+        # the 3D fused cloud on whatever topic Atlas returned for pointcloud.
         "robonix/service/map/occupancy_grid": "/map",
-        "robonix/service/map/pointcloud":     "/rtabmap/cloud_map",
+        "robonix/service/map/pointcloud":     "/robonix/map/cloud",
         # /robonix/map/pose: PoseWithCovarianceStamped published by our
         # tf_to_pose adapter (scripts/tf_to_pose.py, launched alongside
         # rtabmap in rtabmap_2d.launch.py). The adapter polls tf2 for
@@ -532,11 +551,13 @@ def _retry_resolve(cap: Service, cfg: dict, deadline_s: float = 30.0,
     return resolved
 
 
-def _declare_outputs(cap: Service, algo: str, resolved: dict[str, str]) -> None:
+def _declare_outputs(cap: Service, algo: str, resolved: dict[str, str]) -> dict[str, str]:
     """DeclareInterface(transport=ROS2) for every exported contract.
-    All algos publish the same contract surface — only the topic differs."""
+    All algos publish the same contract surface — only the topic differs.
+    Returns the topic Atlas registered per contract; it may rename one to
+    avoid a collision."""
     bindings = _ALGO_TOPIC_BINDINGS[algo]
-    declared = 0
+    declared: dict[str, str] = {}
     for contract_id in _EXPORTED_CONTRACTS:
         if contract_id == "robonix/service/map/odom" and resolved.get("odom_topic"):
             # External odometry remains owned by its primitive/LIO provider.
@@ -559,13 +580,14 @@ def _declare_outputs(cap: Service, algo: str, resolved: dict[str, str]) -> None:
                 if contract_id == "robonix/service/map/occupancy_grid"
                 else "reliable"
             )
-            mapping.declare_ros2_topic(contract_id, topic, qos=output_qos)
-            declared += 1
+            topic = mapping.declare_ros2_topic(contract_id, topic, qos=output_qos)
+            declared[contract_id] = topic
             log.info("declared %s → ROS2 topic %s", contract_id, topic)
         except Exception as e:  # noqa: BLE001
             log.warning("declare %s failed: %s", contract_id, e)
     log.info("declared %d/%d output(s) for algo=%s",
-             declared, len(_EXPORTED_CONTRACTS), algo)
+             len(declared), len(_EXPORTED_CONTRACTS), algo)
+    return declared
 
 
 def _write_resolved_yaml(algo: str, resolved: dict[str, str]) -> str:
@@ -701,6 +723,24 @@ def init(cfg: dict):
             map_frame=cfg.get("map_frame") or "map",
             use_sim_time=sim_time)
     if algo == "slam_toolbox":
+        height_guard = cfg.get("scan_height_guard_enabled", False)
+        if not isinstance(height_guard, bool):
+            return Err("scan_height_guard_enabled must be a boolean")
+        resolved["scan_height_guard_enabled"] = str(height_guard).lower()
+        auto_save = cfg.get("checkpoint_auto_save", True)
+        if not isinstance(auto_save, bool):
+            return Err("checkpoint_auto_save must be a boolean")
+        os.environ["MAPPING_CHECKPOINT_AUTO_SAVE"] = str(auto_save).lower()
+        for key, default in (("checkpoint_area_m2",30.), ("checkpoint_min_interval_s",25.),
+                             ("checkpoint_max_interval_s",60.), ("checkpoint_keep",15)):
+            try:
+                value = float(cfg.get(key, default))
+                if not math.isfinite(value) or value <= 0 or (key == "checkpoint_keep" and not value.is_integer()):
+                    raise ValueError(key)
+            except (TypeError,ValueError):
+                return Err(f"{key} must be a finite positive number")
+            environment = "MAPPING_" + key.upper()
+            os.environ[environment] = str(int(value) if key == "checkpoint_keep" else value)
         # Scan-matching knobs, the slam_toolbox counterpart of rtabmap_params.
         # They reach the launch through the resolved file like every other
         # setting; unset keys keep the launch defaults.
@@ -727,10 +767,14 @@ def init(cfg: dict):
     })
     map_ops.set_active_db(active_db)
 
+    # Declare before writing resolved.yaml: the engine starts from that file and
+    # must publish the cloud on the topic Atlas registered.
+    outputs = _declare_outputs(mapping, algo, resolved)
+    cloud_topic = outputs.get("robonix/service/map/pointcloud", "")
+    map_ops.set_cloud_topic(cloud_topic)
+    if cloud_topic:
+        resolved["map_cloud_topic"] = cloud_topic
     _write_resolved_yaml(algo, resolved)
-
-    # Declare outputs (after resolved.yaml so launch can start in parallel).
-    _declare_outputs(mapping, algo, resolved)
 
     # Map identity / lifecycle broadcast (robonix/service/map/lifecycle).
     # Bridge-owned, algo-independent — the bridge itself publishes it
@@ -783,13 +827,18 @@ def init(cfg: dict):
     # Independent of the page: nothing else notices a pose that has drifted off
     # the map, and a robot acting on one is the failure this guards against.
     webui.start_supervisor()
+    if algo == "slam_toolbox" and active_mode == "mapping":
+        map_ops._slam_session().begin(metadata={"generation": lifecycle.current()["generation"]})
     # RTAB-Map opens its resolved runtime DB in start_engine.sh. Engines with
     # typed artifacts require load_map's safe handover instead. The launcher is
     # initialized to `idle` for this mode, so no empty mapping node can claim
     # map -> odom while global localization is in progress.
     if active_mode == "localization" and algo != "rtabmap":
         try:
-            _begin_startup_localization(persist["map_id"])
+            if persist.get("resume_mapping") == "true":
+                _begin_startup_localization(persist["map_id"], "mapping")
+            else:
+                _begin_startup_localization(persist["map_id"])
         except RuntimeError as e:
             return Err(str(e))
     return Ok()
@@ -845,7 +894,7 @@ def _export_map_snapshot(map_dir: str) -> None:
         return
     log.info("exporting map snapshot → %s", map_dir)
     subprocess.run(
-        ["python3", script, "--out-dir", map_dir, "--timeout", "10"],
+        ["python3", script, "--out-dir", map_dir, "--timeout", "10", *map_ops.snapshot_cloud_args()],
         check=False, timeout=30,
     )
 
@@ -983,11 +1032,10 @@ def get_pose_candidates(req: McpGetPoseCandidatesReq) -> McpGetPoseCandidatesRes
 def load_map(req: McpLoadMapReq) -> McpLoadMapResp:
     """Switch SLAM onto a previously-saved map and relocalize against it, so the
     map frame is the saved one. Set has_initial_pose + x/y/theta when you
-    roughly know where the robot is, for fast convergence. mode is accepted for
-    compatibility but a load always enters localization: RTAB-Map only restores
-    the saved occupancy grid when the database is opened that way. To extend a
-    map, load it and then switch_mode('mapping') — and read that capability's
-    caveat first."""
+    roughly know where the robot is, for fast convergence. For slam_toolbox,
+    mode='mapping' starts verified initialization followed by continued mapping;
+    query get_mode/candidates for asynchronous progress. RTAB-Map retains its
+    read-only load and separate switch_mode behavior."""
     out = map_ops.load_map_impl(req.map_id, req.mode, req.has_initial_pose,
                                 req.x, req.y, req.theta)
     if not out["ok"]:
@@ -1010,8 +1058,10 @@ def pose_estimate(req: McpPoseReq) -> McpPoseResp:
 @mapping.mcp("robonix/service/map/switch_mode")
 def switch_mode(req: McpSwitchReq) -> McpSwitchResp:
     """Flip SLAM between 'mapping' (build/extend the current map) and
-    'localization' (relocalize read-only against it) at runtime — no map load,
-    no restart. The config's map_mode is only the startup default.
+    'localization' (relocalize read-only against it) at runtime. slam_toolbox
+    snapshots its live graph and swaps executables; returning to mapping
+    verifies localization and restores that graph. The config's map_mode is
+    the startup default.
 
     Caveat on localization -> mapping: entering localization opened a new
     RTAB-Map session, and RTAB-Map only links consecutive nodes sharing a

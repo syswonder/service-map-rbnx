@@ -95,6 +95,7 @@ def distance_field(occ, resolution: float):
     big = float(h + w)
     d = np.where(occ, 0.0, big).astype(np.float32)
     diag = float(np.sqrt(2.0))
+    columns = np.arange(w, dtype=np.float64)
     for r in range(h):
         row = d[r]
         if r > 0:
@@ -102,10 +103,8 @@ def distance_field(occ, resolution: float):
             row = np.minimum(row, prev + 1.0)
             row = np.minimum(row, np.concatenate(([big], prev[:-1])) + diag)
             row = np.minimum(row, np.concatenate((prev[1:], [big])) + diag)
-        for c in range(1, w):
-            v = row[c - 1] + 1.0
-            if v < row[c]:
-                row[c] = v
+        # min(row[j] + c-j, j<=c), without a Python loop per cell.
+        row = np.minimum.accumulate(row - columns) + columns
         d[r] = row
     for r in range(h - 1, -1, -1):
         row = d[r]
@@ -114,10 +113,8 @@ def distance_field(occ, resolution: float):
             row = np.minimum(row, nxt + 1.0)
             row = np.minimum(row, np.concatenate(([big], nxt[:-1])) + diag)
             row = np.minimum(row, np.concatenate((nxt[1:], [big])) + diag)
-        for c in range(w - 2, -1, -1):
-            v = row[c + 1] + 1.0
-            if v < row[c]:
-                row[c] = v
+        row = (np.minimum.accumulate((row + columns)[::-1])[::-1]
+               - columns)
         d[r] = row
     return d * resolution
 
@@ -220,7 +217,8 @@ def _allowed_positions(grid, standable, xs, ys):
 
 
 def global_scan_match(grid, msg, tolerance_cells: int = 3,
-                     sensor_xy: tuple = (0.0, 0.0)) -> Optional[Match]:
+                     sensor_xy: tuple = (0.0, 0.0), *,
+                     fine_candidate_budget: Optional[int] = None) -> Optional[Match]:
     """Best pose for `msg` on `grid`, or None when the scan says nothing.
 
     `grid` is `localizers._Grid`; the search runs over its free cells, since a
@@ -244,6 +242,13 @@ def global_scan_match(grid, msg, tolerance_cells: int = 3,
     if len(ranges) < 20:
         return None
 
+    # Partial maps can have many similar coarse maxima in the old room.
+    # Incremental startup may spend more work to retain a remote hypothesis;
+    # scoring, acceptance, and the ordinary localization default stay intact.
+    budget = FINE_CANDIDATES if fine_candidate_budget is None else fine_candidate_budget
+    if not isinstance(budget, int) or not 1 <= budget <= 512:
+        raise ValueError("fine candidate budget must be an integer in [1,512]")
+
     # Candidate positions: free cells on a coarse lattice, with room for the
     # robot's own footprint so it is not placed against a wall it would be
     # touching.
@@ -263,10 +268,10 @@ def global_scan_match(grid, msg, tolerance_cells: int = 3,
                       px.astype(np.float32), py.astype(np.float32),
                       np.full(len(px), yaw, dtype=np.float32), sensor_xy,
                       sigma_m=COARSE_SIGMA_M)
-        for i in np.argsort(s)[-FINE_CANDIDATES:]:
+        for i in np.argsort(s)[-budget:]:
             best.append((float(s[i]), float(px[i]), float(py[i]), float(yaw)))
     best.sort(reverse=True)
-    best = best[:FINE_CANDIDATES]
+    best = best[:budget]
 
     # Fine pass around each surviving candidate.
     offs = np.arange(-COARSE_STEP_M, COARSE_STEP_M + 1e-6, FINE_STEP_M, dtype=np.float32)
@@ -279,11 +284,18 @@ def global_scan_match(grid, msg, tolerance_cells: int = 3,
         gx, gy = _allowed_positions(grid, standable, gx, gy)
         if not len(gx):
             continue
-        for dy in dyaws:
-            s, _ = _score(grid, field, known, ranges, angles, gx, gy,
-                          np.full(len(gx), cyaw + dy, dtype=np.float32), sensor_xy)
-            i = int(np.argmax(s))
-            refined.append((float(s[i]), float(gx[i]), float(gy[i]), float(cyaw + dy)))
+        # Score all yaw offsets together. Thousands of tiny NumPy calls
+        # repeatedly hand the GIL to ROS callbacks and can take minutes in the
+        # live service despite taking seconds in an isolated process.
+        count = len(gx)
+        headings = np.repeat(np.asarray(cyaw + dyaws, dtype=np.float32), count)
+        scores, _ = _score(grid, field, known, ranges, angles,
+                           np.tile(gx, len(dyaws)), np.tile(gy, len(dyaws)),
+                           headings, sensor_xy)
+        scores = scores.reshape(len(dyaws), count)
+        for row, dy in zip(scores, dyaws):
+            i = int(np.argmax(row))
+            refined.append((float(row[i]), float(gx[i]), float(gy[i]), float(cyaw + dy)))
     refined.sort(reverse=True)
     if not refined:
         return None

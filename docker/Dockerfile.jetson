@@ -93,7 +93,7 @@ WORKDIR /ws
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpcl-io1.12 libyaml-cpp0.7 \
     libboost-serialization1.74.0 libboost-filesystem1.74.0 libtbb12 \
-    python3-pip \
+    python3-pip gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip3 install --no-cache-dir \

@@ -57,6 +57,15 @@ start: bash scripts/start.sh
 # needs its DeclareInterface call in atlas_bridge too.
 stop: bash scripts/stop.sh
 
+panels:
+  - name: map
+    title: Mapping
+    type: http
+    port: 8091
+    host_config: webui_host
+    port_config: webui_port
+    host_env: MAPPING_WEBUI_HOST
+
 capabilities:
   - name: robonix/service/map/occupancy_grid
     transport: ros2

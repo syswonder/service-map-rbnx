@@ -117,8 +117,7 @@ PyYAML runtime.
 
 Removing a false obstacle can reopen a route. It cannot repair a warped pose
 graph, odometry drift, wrong extrinsics or real obstacles detected by the live
-sensors. Checkpoints, local SLAM rebuilding and Explore integration are separate
-work. This change does not claim physical navigation acceptance.
+sensors. Checkpoints and local SLAM rebuilding have separate [operator workflows](../README.md#slam_toolbox). Region exploration requires a separately deployed Explore package. This change does not claim physical navigation acceptance.
 
 Tests cover sparse reconstruction/restart, original artifact preservation,
 revision conflicts, concurrent saves, failed activation, base changes, negate,

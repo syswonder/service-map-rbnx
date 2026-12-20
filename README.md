@@ -1,153 +1,291 @@
-# mapping_rbnx
+# Robonix Map Service
 
-SLAM mapping service for [Robonix](https://github.com/syswonder/robonix). It
-turns a robot's lidar / camera / odom streams into a live **2D occupancy
-grid**, a **3D point cloud**, and a **SLAM-corrected pose**, published under a
-fixed, engine-agnostic capability surface (`robonix/service/map/*`), and
-persists named maps so a robot can re-localize across restarts.
+[中文说明](README.zh-CN.md)
 
-It is a Robonix **service** package: it registers with `atlas`, discovers its
-sensor inputs by capability contract (never hardcoded topics), and is brought
-up by `rbnx boot`. Consumers (`scene`, `nav`) bind the contracts, not the
-SLAM engine.
+Build maps and localize a robot with **RTAB-Map** or **slam_toolbox**. The
+service discovers sensors through Atlas and exposes stable
+`robonix/service/map/*` capabilities to Navigation, Scene and other clients.
 
-- **[Occupancy grid editor](docs/grid-editor.md)**: edit saved grids as reversible deltas; keep the SLAM pose graph unchanged.
-- Capability surface, config schema, and persistence layout: **[CAPABILITY.md](CAPABILITY.md)**.
-- Provider instance configuration reference: **[config.spec](config.spec)**.
-- Offline global-localization benchmark, dataset setup, and results: **[BENCHMARK.md](BENCHMARK.md)**.
+| Choose | Inputs | Main workflows |
+| --- | --- | --- |
+| [slam_toolbox](#slam_toolbox) | 2D LaserScan + odometry TF; a projected 3D lidar scan also works | Global initial localization, fresh/incremental mapping, checkpoints, regional rebuilding, navigation-grid editing |
+| [RTAB-Map](#rtab-map) (default) | 2D/3D lidar and/or RGB-D; external or internal odometry | 2D/3D mapping, database localization, pose seeding |
 
-## SLAM engines (`algo`)
+A 3D cloud output depends on the engine and inputs; slam_toolbox builds a 2D
+map. The repository also retains two earlier 3D lidar–IMU backends:
+**DLIO** (Direct LiDAR-Inertial Odometry) and **FAST-LIO2**, which combine laser
+scans with inertial measurements to estimate motion and build maps. These are
+legacy experimental options outside the workflows below; neither supports
+saved-map localization here, and FAST-LIO2 has known drift in this integration.
 
-| algo | use | inputs |
-|---|---|---|
-| `rtabmap` *(default, recommended)* | sim + real; 2D/3D/RGBD, sensor-agnostic | any of lidar2d / lidar3d / rgbd (+ odom) |
-| `dlio` | real-robot 3D Livox + IMU | lidar3d + imu, needs a colcon ws at `/ws/install` |
-| `slam_toolbox` | 2D lidar only; CPU-only, no database, pose graph serializes to two files | lidar2d (+ odom via tf) |
-| `fastlio2` | **broken (drift)** — repro only | — |
+## Connect the service to a robot
 
-Saved maps are engine-tagged. `save_map` records the engine in the map's
-`meta.yaml`, `list_maps` reports it, and `load_map` refuses a map built by a
-different engine by name instead of failing somewhere inside the load. The
-directory layout does not change with the engine — `occupancy.{pgm,yaml,png}`,
-`cloud.pcd`, `meta.yaml` plus that engine's graph (`rtabmap.db`, or
-`posegraph.posegraph` + `posegraph.data`) — so scene, the web UI and every other
-consumer read one shape. The web UI names the running backend in its header and
-greys out library entries built by another one.
+### 1. Prepare sensors, TF and storage
 
-### Tuning `slam_toolbox`
+Install/configure Robonix and the robot's sensor primitives first. Values in
+`sensor_providers` are **deployment provider names**, not ROS topic names.
+Atlas resolves their topics during initialization. Bind only the inputs you use.
 
-`slam_toolbox_params` is the counterpart of `rtabmap_params`. The defaults suit
-a slow indoor platform in a room-scale map; an unknown key fails at init.
+| Role | Atlas contract | Use |
+| --- | --- | --- |
+| `lidar2d` | `robonix/primitive/lidar/lidar` | Native LaserScan |
+| `scan_converter` | `robonix/service/lidar/scan_converter/scan` | LaserScan from `service-pcld2lscan-rbnx` |
+| `lidar3d` | `robonix/primitive/lidar/lidar3d` | PointCloud2 for RTAB-Map |
+| `rgb`, `depth` | `robonix/primitive/camera/rgb`, `…/depth` | Bind both for RGB-D |
+| `odom` | `robonix/primitive/chassis/odom` | External odometry |
+| `imu` | `robonix/primitive/imu/imu` | RTAB-Map internal lidar ICP odometry, with Madgwick filtering |
 
-| key | default | what it does |
-|---|---|---|
-| `min_travel_m` | `0.1` | distance before a new pose-graph node |
-| `min_heading_rad` | `0.1` | rotation before a new pose-graph node |
-| `scan_buffer` | `30` | recent scans matched against each other (`scan_buffer x min_travel_m` should stay near the room scale) |
-| `loop_search_m` | `2.5` | radius searched for a loop closure |
+Use either `lidar2d` or `scan_converter`, never both. For a 3D lidar with
+slam_toolbox, deploy the scan-converter service separately and bind its output;
+binding `lidar3d` alone is insufficient.
 
-## Localization engines (`localizer`)
+Confirm the TF chain `odom → base_link → sensor` at sensor timestamps. The
+odometry provider must supply continuous motion and the odom-to-body transform;
+binding its topic does not create missing TF. Mapping owns `map → odom`.
+Match `base_frame` and `odom_frame` to the robot and Navigation, and leave
+`map_frame` at `map`. Use the same ROS domain, networking and clock throughout;
+set `use_sim_time: true` only for a deployment using `/clock` consistently.
 
-Building a map and localizing in a saved one are separate jobs, and the second
-one is where "click 2D Pose Estimate, then click again" comes from: a scan
-matcher can only refine a guess it is already given. A particle filter over the
-saved occupancy grid can start from no guess at all. This applies to
-slam_toolbox; RTAB-Map relocalizes against its own database and ignores
-`localizer`.
+Keep map and checkpoint directories on persistent storage. Set these in the
+**service launch environment**, not in the deployment's `config` block:
 
-The localizer never publishes `map → odom` (`tf_broadcast: false`): one node
-owns that frame at every instant, which is the SLAM engine. `load_map` uses the
-localizer as a **relocalization plugin, not a second localizer**: the SLAM engine is held, the filter is started and told to scatter
-its particles, and as soon as it converges its pose is handed to the engine
-(`activate` at that pose) and the filter is stopped. Exactly one node publishes
-`map → odom` when that returns — the engine — so the deployment can still map,
-switch mode and load again, and an engine added later plugs into the same three
-calls (`hold`, `activate(pose)`, `resume`).
+```bash
+export MAPPING_MAPS_DIR=/absolute/persistent/path/maps
+export MAPPING_CHECKPOINT_DIR=/absolute/persistent/path/slam-checkpoints
+```
 
-| localizer | what `load_map` does | cost |
-|---|---|---|
-| `none` *(default)* | the SLAM engine localizes in its own map; a pose seed is effectively required | engine-dependent |
-| `amcl` | `map_server` serves the saved grid, `nav2_amcl` owns `map → odom`; **no initial pose → global localization** (particles over the whole map) | CPU only, tens of MB |
-| `beluga` | same interfaces via `beluga_amcl` (drop-in), plus NDT variants | same |
+Native defaults are `<package>/maps` and its sibling `slam-checkpoints`.
+Docker defaults are `/mapping/maps` and `/mapping/slam-checkpoints` in the
+mounted package. The Docker launcher mounts explicitly configured directories.
+Back up both stores before replacing a deployment or clearing its package cache.
+
+### 2. Choose a runtime target
+
+Set `manifest:` on the mapping service entry, alongside `url:` and `config:`.
+
+| Target | Manifest | Requirements |
+| --- | --- | --- |
+| x86_64 Docker | `package_manifest.yaml` (default) | Docker; ROS 2 Humble image built by the package |
+| Jetson arm64 Docker | `package_manifest.jetson-docker.yaml` | Compatible L4T/container environment |
+| Jetson arm64 native | `package_manifest.jetson-native.yaml` | Host ROS 2 Humble and required engine/development packages |
+
+For native builds, source the host ROS environment first. The build currently
+checks RTAB-Map and `imu_filter_madgwick` even when selecting slam_toolbox.
+The slam_toolbox workflows also need slam_toolbox, Nav2 map server, and the
+chosen optional localizer (`nav2_amcl` or `beluga_amcl`). Graph tools require
+CMake, a C++ compiler, Eigen, Boost serialization/filesystem/system/thread and
+TBB. Their CMake configuration requires **slam_toolbox 2.6.10 exactly**;
+compile against the running engine's Karto/Boost ABI on the target architecture.
+The package build compiles these tools when slam_toolbox is installed. See
+[native localization implementation](native/slam_localization/README.md).
+
+The x86 image rebuilds `rtabmap_util` with
+`docker/rtabmap_ros-evict-local-grids.patch`, which drops the cached local grids
+of nodes that `Rtabmap/MemoryThr` moved to Long-Term Memory. The Jetson native
+target runs the host's `ros-humble-rtabmap-ros` without the patch: there the
+cache grows with the map for as long as a map topic has a subscriber.
+
+### 3. Build, boot and check
+
+Add one of the algorithm configurations below to the robot's existing
+`robonix_manifest.yaml`, retaining its primitives and other services. Replace
+all example provider names and map IDs with your deployment's values.
+
+```bash
+rbnx build -f robonix_manifest.yaml
+rbnx boot -f robonix_manifest.yaml
+```
+
+Open `http://127.0.0.1:8091` on the robot, or tunnel from your workstation:
+
+```bash
+ssh -N -L 8091:127.0.0.1:8091 robot-user@robot-host
+```
+
+Then open the same URL locally. The page defaults to loopback and has no
+authentication. Keep that default or protect an explicitly configured
+`webui_host` with an authenticated deployment overlay. `webui_port: 0` disables
+HTTP, including the editor and HTTP APIs; capability clients still work.
+
+Before driving, confirm the page reports the intended backend, sensor topics
+resolve, pose updates, and live laser returns align with walls. Pan by dragging,
+zoom with the wheel, and double-click to fit. Loading/starting may return before
+localization finishes: **an accepted request or a map preview is not a verified
+robot position**. Wait for completion and check fresh scans before navigation.
+
+## slam_toolbox
+
+### Configure fresh mapping
 
 ```yaml
 service:
   - name: mapping
+    url: https://github.com/syswonder/service-map-rbnx
+    # manifest: package_manifest.jetson-native.yaml
     config:
-      algo: slam_toolbox     # mapping still runs on the SLAM engine
-      localizer: amcl        # localization on saved maps, global relocalization
+      algo: slam_toolbox
+      base_frame: base_link
+      odom_frame: odom
+      sensor_providers:
+        lidar2d: front_lidar       # OR scan_converter: pcld2lscan
+        odom: base_chassis
+      localizer: amcl
       localizer_particles: {min: 500, max: 2000}
+      map_mode: mapping
+      # For large maps, set to false and save checkpoints manually while stationary.
+      checkpoint_auto_save: true
+      checkpoint_area_m2: 30
+      checkpoint_min_interval_s: 25
+      checkpoint_max_interval_s: 60
+      checkpoint_keep: 15
 ```
 
-For `slam_toolbox`, `get_pose_candidates` exposes scan-matched Top-K positions
-from the current localization run to Scene and other clients when the match
-is low-scoring or ambiguous. Startup and Relocalize use the same controller:
-one scan search, then either a clear automatic pose or up to five cached
-candidates with AMCL/Beluga running alongside operator selection. Both paths
-verify the live laser before the map engine takes over. Candidate queries
-only read the cached result; they never repeat the global search. Relocalize
-cancels the previous run before starting a fresh search. The
-operation rejects other engines; RTAB-Map keeps its existing `/initialpose`
-path and does not use this candidate algorithm. Already confirmed localization
-returns no candidates. A confident automatic
-match returns an empty list and requires no operator choice. The mapping Web
-UI shows ambiguous candidates as numbered arrows; choosing one submits it
-through the existing `pose_estimate` service. Check the reported `map_id` and
-`generation` against the current map before using a candidate, then wait for
-localization and live scan verification. `pose_estimate` also accepts a manual
-guess when needed.
+`localizer: amcl` enables pose-free initialization with a particle-filter
+fallback; `beluga` is an alternative if installed. The default `none` requires
+a sufficiently accurate initial pose for native scan matching. AMCL/Beluga
+assist initialization and stop after handover; they do **not** broadcast TF or
+track in parallel with the active SLAM engine.
 
-The launch branches on the provider roles bound by the deployment, so the same
-service supports 2D lidar, 3D lidar, RGB-D, and external odometry without
-robot-specific branches.
+Optional `slam_toolbox_params` tune both mapping and localization:
 
-## How to integrate it on your robot
+| Key | Default | Meaning |
+| --- | ---: | --- |
+| `min_travel_m` | 0.1 | Translation before adding a graph node, metres |
+| `min_heading_rad` | 0.1 | Rotation before adding a graph node, radians |
+| `scan_buffer` | 30 | Recent scan buffer |
+| `loop_search_m` | 2.5 | Loop-closure search radius, metres |
 
-1. **Register your sensors** as Robonix primitives under the standard
-   contracts (`robonix/primitive/lidar/lidar3d`, `.../camera/depth`,
-   `.../chassis/odom`, …). mapping discovers them via atlas.
+Other keys are rejected; values must be positive. See [config.spec](config.spec)
+for validation and defaults. Tilt, invalid-TF and motion guards protect mapping
+input. `scan_height_guard_enabled: true` additionally rejects scans more than
+4 cm above/below the first accepted scan; leave it off for intended body-height
+changes. Detecting real tilt requires full upstream orientation, not yaw-only TF.
 
-   A 3-D lidar may instead be projected by `service-pcld2lscan-rbnx`. Bind its
-   output with `sensor_providers.scan_converter`; `slam_toolbox` and particle
-   filter localizers then consume the resolved LaserScan topic.
-2. **Pick a deployment target** and reference the matching package manifest
-   from your deploy `robonix_manifest.yaml`:
+### Build and save the first map
 
-   ```yaml
-   service:
-     - name: mapping
-       url: https://github.com/syswonder/service-map-rbnx
-       # manifest: package_manifest.jetson-native.yaml   # x86+docker is default
-       config:
-         sensor_providers:
-           lidar3d: roof_lidar
-           rgb: front_camera
-           depth: front_camera
-           odom: base_chassis
-         occupancy_sources: [lidar]
-         deskew_lidar: true
-         params_file: config/rtabmap_params.yaml
-         rtabmap_params:
-           Grid/FootprintLength: 0.84
-           Grid/FootprintWidth: 0.60
-   ```
-3. `rbnx build -f robonix_manifest.yaml` then `rbnx boot -f robonix_manifest.yaml`.
-4. Consume the map: subscribe to `robonix/service/map/occupancy_grid` /
-   `.../pointcloud` / `.../pose` (resolve them via atlas).
+1. Boot with `map_mode: mapping` and no `mapping_base_map_id`, or choose **New mapping session** on the page. This replaces unsaved live work with an empty graph.
+2. Drive slowly through the space, revisit recognizable structures and inspect wall/scan alignment. Mapping does not drive the robot.
+3. Watch **Checkpoints** for successful backups. Use **Save checkpoint now** before a difficult section.
+4. Use **Save** with a new ID, for example `office-v1`. Confirm success in **Maps**. A checkpoint is a recovery version, not a named library map.
 
-[`config/rtabmap_params.template.yaml`](config/rtabmap_params.template.yaml) is
-only a starting template. Copy it into the robot deployment repository and set
-`params_file`; Mapping never loads the upstream template at runtime. Inline
-`rtabmap_params` applies after the deploy-owned file.
+### Localize on a saved map, including an unknown starting position
 
-With external odometry, `deskew_lidar` compensates each PointCloud2 point in
-the odom frame before SLAM. Bind only the sensor roles Mapping should consume.
+For subsequent boots, replace the startup fields with:
 
-### Separate localization and navigation odometry
+```yaml
+map_mode: localization
+map_id: office-v1
+```
 
-Some robots need accurate ICP/RGB-D odometry for RTAB-Map localization but a
-lower-latency chassis odometry stream for navigation. Enable the optional
-split-odometry bridge for this setup:
+Or choose **Maps → Load** at runtime. With AMCL/Beluga configured and no pose
+seed, the service searches the saved occupancy using the current scan. A clear
+match proceeds automatically; ambiguous matches expose up to five numbered
+pose candidates while the particle filter assists initialization.
+
+1. Put the robot in mapped space with distinctive visible geometry and keep it still for the initial search.
+2. If candidates appear, select the correct **position and heading**. If none is correct, use **Set pose estimate**, pressing at the robot location and dragging in its heading, or restart with **Relocalize**. Controlled motion may help the particle-filter fallback where safe.
+3. Wait for live-scan verification and engine handover. Candidate acceptance alone is insufficient. The controller uses multiple live scans; only the verified engine publishes the public map transform.
+4. Check that fresh returns sit on walls, then resume tasks. **Relocalize** starts a new run and invalidates old candidates if the robot was carried or localization is wrong.
+
+During saved-map localization, the service also monitors fresh, timestamp-aligned
+scan evidence. Sustained disagreement or stale inputs can withdraw localization
+trust and trigger a new localization run; inspect the status before resuming tasks.
+
+Global localization is within the selected map, not automatic selection among
+maps. Repeated rooms/corridors can require operator confirmation. Edited grids
+help initialization, but ongoing localization still uses the native graph.
+
+### Continue a saved map
+
+Choose **Maps → Continue mapping**, or boot with:
+
+```yaml
+map_mode: mapping
+mapping_base_map_id: office-v1
+```
+
+The service verifies initial localization against the old map **before** it
+admits scans to the mapping engine. Resolve candidates as above, wait for
+handover, drive through additional space and save as `office-v2`. `map_id` alone
+in mapping mode does not request continuation. The saved base stays unchanged.
+
+**Mode switching:** mapping → localization captures the complete current graph
+into a private read-only snapshot, including new observations. Switching back
+continues that snapshot after verified localization. This runtime snapshot is
+not a named map; use **Save** to retain a deployable version across restarts.
+
+### Recover from a checkpoint
+
+> **For large maps, we recommend disabling automatic checkpoints** (`checkpoint_auto_save: false`).
+> slam_toolbox holds a lock while serializing the full pose graph. As the graph grows,
+> this can delay scan matching and pose updates. After mapping each area, stop the robot,
+> click **Save checkpoint now**, and wait for confirmation before moving on.
+> An interruption can cost you any progress since the last successful save.
+
+Set `checkpoint_auto_save: false` in the mapping config to disable automatic
+checkpoints on resume, area growth and periodic saves. **Save checkpoint now**,
+named map saves, restore and SLAM monitoring remain available. Switching to
+localization still saves the current graph. Automatic saving defaults to enabled.
+
+Automatic checkpoints trigger at 30 m² of newly known coverage, no more often
+than every 25 s, with a 60 s periodic fallback when revisiting known space.
+Defaults retain 15 complete graph snapshots **per session**. Older sessions
+are not automatically deleted. Budget storage for full graphs and scan data.
+
+1. Open **Checkpoints**. Select the current session, restore-source session, or **All history**; confirm the map/session and thumbnail before restoring.
+2. Choose **Restore**. Unsaved progress will be replaced. Files, hashes, frame compatibility and cold loading are validated first.
+3. Review the checkpoint preview. Move the robot into known free space on **that checkpoint**, keep it still, then confirm placement. A preview deliberately has no live pose/scan overlay and does not mean localization has started.
+4. Complete candidate selection and live verification. Successful recovery starts a new mapping session from the checkpoint; the source checkpoint remains intact.
+5. Rescan as needed, then save under a new map ID.
+
+A `suspect` session means the motion/pose/graph guards detected a large anomaly
+and stopped mapping. Inspect the cause and recover a known-good checkpoint.
+Do not reset just to clear an error if the previous map must be retained.
+Checkpoints use background serialization, validation and atomic publication;
+serialization still locks the native graph and its cost grows with graph size.
+They are not a guarantee against all drift or a substitute for backups.
+
+### Rebuild a changed region
+
+Use **Local rebuild** when old sensor observations must be retired, such as
+furniture removal. Ordinary continuation adds observations and can retain old
+obstacles. Use grid editing instead for a navigation-only pixel correction.
+
+1. In **Maps**, choose an unedited slam_toolbox source map → **Local rebuild**.
+2. On its saved-map preview, draw a rectangle or closed polygon around the changed area. Live overlays are hidden while selecting.
+3. Choose **Prepare rebuild** and inspect the **cleared working preview**. This creates a temporary copy, not a library entry, and leaves the saved source unchanged.
+4. Place the robot **outside the selected area, in retained known free space** on the cleared preview. Confirm the checkbox, then choose **Localize and start rebuilding**.
+5. Resolve localization candidates and wait for verified mapping. Drive into the region to rescan using teleoperation or navigation waypoints. Optional `skill-explore-rbnx` region exploration is a separate deployment.
+6. Save the completed result as a new map, then load and inspect it before using it for tasks. Rebuild preparation is temporary; after a restart or map-context change, prepare again.
+
+Historical rays intersecting the selection are invalidated in both native
+archives. This can also remove observations outside the selection. Empty scans
+retain graph topology during rebuilding; final save cleans them up and checks
+connectivity. If saving is refused, keep the session/checkpoints and add
+connecting observations before retrying. Sources with active separate grid
+edits are rejected: use an unedited graph source.
+
+
+### Edit the navigation grid
+
+1. Save a map, then select **Maps → Edit grid** (or `/editor?map_id=office-v1`).
+2. Paint obstacles/free/unknown cells, draw walls or rectangles, and inspect the result. Undo/redo is available before saving.
+3. Save edits. During saved-map localization, the effective edited grid feeds the map capability and Web UI. An initialization already in progress keeps its original revision; reload/relocalize to initialize using the new one.
+4. Export PGM and YAML from the same revision if needed. **Restore** creates a revision without overrides; previous revisions remain available on disk.
+
+Editing preserves map geometry and original graph files. It cannot repair a
+warped graph, bad odometry or real obstacles still detected by live sensors.
+During mapping the output remains the live raw grid. For slam_toolbox,
+Navigation/Scene must resolve the occupancy capability, currently
+`/robonix/map/navigation_grid`; explicit `/map` overrides bypass the edited grid
+and must be updated, including Nav2's static layer. The relay also runs with
+HTTP disabled. Other backends support editing/export only, without automatic
+application to localization/navigation. Back up `.grid-edits` with the map.
+See [grid-editor reference](docs/grid-editor.md) for imports, revisions and size limits.
+
+## RTAB-Map
+
+### Configure inputs and deploy
 
 ```yaml
 service:
@@ -155,288 +293,167 @@ service:
     url: https://github.com/syswonder/service-map-rbnx
     config:
       algo: rtabmap
-      base_frame: base_link
-
-      # Private RTAB-Map odometry frame.
-      odom_frame: odom_icp
-
-      # Public chassis odometry used by navigation.
-      navigation_odom_bridge: true
-      navigation_odom_topic: /odom
-      navigation_odom_frame: odom
-
       sensor_providers:
         lidar3d: roof_lidar
-        # Do not bind odom in split-odometry mode.
+        odom: base_chassis
+        # rgb: front_camera
+        # depth: front_camera
+      occupancy_sources: [lidar]
+      deskew_lidar: true
+      params_file: config/rtabmap_params.yaml
+      rtabmap_params:
+        Grid/FootprintLength: 0.84
+        Grid/FootprintWidth: 0.60
 ```
 
-In this mode, RTAB-Map uses an internal message-only odometry trajectory in
-`odom_icp`, the chassis owns `odom -> base_link`, and Mapping publishes the
-correction required by navigation:
+Copy [the parameter template](config/rtabmap_params.template.yaml) into the
+**robot deployment repository** at `config/rtabmap_params.yaml` before building,
+and adjust dimensions for the robot. `params_file` is relative to the deployment
+manifest; `payload_profile` and inline `rtabmap_params` override it. The
+upstream template is not loaded automatically. Deskew requires lidar3d
+per-point timestamps; omit it for 2D/RGB-D or clouds without them. With
+external odometry it uses odom TF.
 
-```text
-map -> odom -> base_link
-```
+For 2D lidar, replace `lidar3d` with `lidar2d` or `scan_converter`. For RGB-D,
+bind both `rgb` and `depth`; set `occupancy_sources: [depth]` or `[lidar, depth]`
+according to the resolved inputs. Without bound odometry RTAB-Map uses internal
+odometry. `localizer`, checkpoints and regional rebuilding described above
+are slam_toolbox features; RTAB-Map localizes against its own database.
 
-The bridge computes `map -> odom` from RTAB-Map localization and the two
-timestamp-aligned odometry poses. `odom_frame` and `navigation_odom_frame`
-must be different, and `sensor_providers.odom` must not be configured.
+### Heap trimming
 
-The feature defaults to `false`; existing external- and internal-odometry
-deployments are unchanged. See [config.spec](config.spec) for the complete
-field definitions.
+`scripts/build.sh` compiles `scripts/libmapping_autotrim.so` for the target
+(inside the image for docker targets, on the host for jetson-native).
+`start_engine.sh` preloads it into the rtabmap process by default. The
+constructor only arms when `/proc/self/comm` is `rtabmap`, so the
+`ros2 launch`/Python children inherit the preload but stay inert; a detached
+thread calls `malloc_trim(0)` every 30 s.
 
-## Deployment targets
+RTAB-Map's `MemoryThr` moves old signatures to SQLite but leaves the freed C++
+objects in glibc arenas. On Orin NX a bounded run without the trim plateaued
+near 625 MiB; with it a 30-minute run held ~436-458 MiB, and one explicit trim
+call returned ~161 MiB. It only returns free pages: the working-memory payload
+still sets the floor, and the database size is unchanged.
 
-One package, three targets (selected by the deploy `manifest:` field — see
-[CAPABILITY.md](CAPABILITY.md#deployment-targets)):
+Set `MAPPING_AUTOTRIM=false` to disable it, `MAPPING_AUTOTRIM_INTERVAL_S` to
+change the period, or `MAPPING_AUTOTRIM_LIB` to point at another build. The
+`.so` is a build artifact and is not committed.
 
-| target | manifest | runtime |
-|---|---|---|
-| x86_64 + docker | `package_manifest.yaml` | docker (`docker/Dockerfile`) |
-| arm64 Jetson + docker | `package_manifest.jetson-docker.yaml` | docker (`docker/Dockerfile.jetson`, L4T) |
-| arm64 Jetson + native | `package_manifest.jetson-native.yaml` | host ROS2 (`scripts/start_native.sh`) |
+### Payload retention
 
-Add a target by adding a `package_manifest.<target>.yaml` plus a case branch
-in `scripts/build.sh` — the rest of the package is unchanged.
+`payload_profile` selects how much per-node payload RTAB-Map keeps:
 
-The generated ROS 2 overlay intentionally builds only Robonix's custom `map`
-interface package. Standard interfaces such as `sensor_msgs` continue to come
-from the target's ROS 2 Humble installation, preserving its support libraries
-and CMake exports for consumers such as `cv_bridge`.
+| value | effect |
+|---|---|
+| `full` (default) | no overlay; retention comes from `params_file` and `rtabmap_params` |
+| `lean` | sets `Mem/ImageKept`, `Mem/BinDataKept` and `Mem/RawDescriptorsKept` off and caps `Kp/MaxFeatures` at 300; smaller database, lower memory per node and faster mapping |
 
-## Maps, modes and session state
+With `lean`, RTAB-Map still stores the graph, visual words, laser scans and user
+data, but does not write RGB/depth images or raw feature descriptors for a node.
+Because the laser scan is kept, a saved lean map can still rebuild its published
+occupancy grid when reloaded; what is gone is the image/depth payload.
 
-### Three databases, kept apart
-
-RTAB-Map never writes a saved map. Knowing which file is which explains every
-rule below.
-
-| database | path | who writes it |
-|---|---|---|
-| saved map | `{MAPPING_MAPS_DIR}/{map_id}/rtabmap.db` | `save_map` only, once — immutable afterwards |
-| runtime database | `{MAPPING_RUNTIME_DB_DIR}/…` (default `/tmp/robonix-mapping-runtime`) | RTAB-Map, continuously. A mapping session gets a fresh empty one; a load gets a copy of the saved map |
-| legacy default | `~/.ros/rtabmap.db` | nothing, in a normal deployment — kept only as a last-resort fallback for `save_map` |
-
-A saved map directory holds the artifacts alongside the database:
-
-```
-maps/lab_3f/rtabmap.db  occupancy.pgm  occupancy.yaml  occupancy.png  cloud.pcd  meta.yaml
-```
-
-`map_ops` keeps one record of which database is live and hands it to
-`save_map`. Every entry point — deployment config, gRPC, MCP, the web UI —
-updates the same record, so a map saved after a load snapshots the database
-RTAB-Map actually holds open.
-
-### Startup configuration
-
-`map_mode` and `map_id` in the deployment config choose the startup state.
-There are two useful combinations:
+The overlay is applied after `params_file` and before `rtabmap_params`, so a
+single key can be restored per deployment. To continue a lean map incrementally
+with the full image/depth payloads, keep the payload switch and restore
+`Mem/BinDataKept` inline:
 
 ```yaml
-# Build a new map. This is the default: omit both keys and you get it.
-mapping:
-  config: {}
-
-# Come up localized on a saved map — the stable-frame form used for tasks.
-mapping:
-  config:
-    map_mode: localization
-    map_id: lab_3f
+      payload_profile: lean
+      rtabmap_params:
+        Mem/BinDataKept: true
 ```
 
-- `map_mode` defaults to `mapping`, which always opens a **fresh, empty**
-  runtime database. A `map_id` given alongside it is ignored: it names a saved
-  artifact, not a live session, and mapping never reopens one. There is no
-  "start up and keep extending map X" configuration.
-- `map_mode: localization` requires `map_id`, and fails to start if that map
-  is missing — deliberately, rather than silently mapping from the boot pose.
-  It copies the saved database to a runtime path and localizes against the
-  copy, so the **map frame is stable across restarts** and Scene can load
-  semantic state for the same id.
-- `reset_map: true` is only meaningful in mapping mode.
+`full` does not force the keys back on: remove any lean values copied into
+`params_file`.
 
-### Runtime operations
+### Map, save and localize
 
-| operation | changes the database | changes the mode | changes the frame |
-|---|---|---|---|
-| `save_map(map_id)` | no — snapshots the live database into a new saved map | no | no |
-| `load_map(map_id)` | yes — copies the saved map and switches onto the copy | yes, to localization | yes, to the loaded map's frame |
-| `switch_mode(mode)` | no | yes | no |
-| `reset_map` | no — clears working memory, the file stays | back to mapping | **yes** — origin becomes the robot's current pose |
-| `pose_estimate(x, y, θ)` | no | no | no |
-| `delete_map(map_id)` | removes a saved map from disk | no | no |
+1. Start in `map_mode: mapping` (default). Each start creates a fresh runtime database. Drive the area and save as a new map ID.
+2. For tasks, boot with `map_mode: localization` plus `map_id`, or choose **Maps → Load**. The saved database is copied to a private runtime path.
+3. If localization needs a seed, use **Set pose estimate** with correct heading (`/initialpose` for ROS clients), then inspect live laser alignment. RTAB-Map does not use the slam_toolbox Top-K candidates.
+4. To build another map, restart in mapping mode and save under a new ID. A saved library entry is never overwritten.
 
-Notes that matter in the field:
+`load_map` always enters RTAB-Map localization, even if a caller requests mapping.
+Switching from localization back to mapping can leave the loaded component out
+of the published map until a loop closure reconnects it; the saved database is
+not deleted. Prefer a fresh mapping restart for a new map. **Reset** changes
+the origin to the current robot pose and invalidates previously recorded
+coordinates. Preserve useful work with **Save** before loading or resetting.
 
-- **`save_map` publishes once.** Saving under an existing `map_id` is refused;
-  a corrected map goes under a new id.
-- **`load_map` always localizes.** A `mapping` mode argument is accepted and
-  coerced, because RTAB-Map only restores the saved occupancy grid when the
-  database is opened for localization.
-- **`reset_map` invalidates coordinates.** The rebuilt map does not share the
-  old frame, so positions recorded against the previous map are stale. The
-  lifecycle broadcast bumps its generation to say so.
-- **Loading replaces the live session.** Anything mapped since the last save
-  is gone; save first.
+RTAB-Map's runtime database defaults to `/tmp/robonix-mapping-runtime`; it is
+separate from `<maps>/<id>/rtabmap.db`. The optional RTAB-Map viewer needs an X
+server; headless operation is supported. Set `MAPPING_ENABLE_VIZ=false` in the
+launch environment to disable the viewer.
 
-### Switching mode at runtime
+### Optional: separate navigation odometry
 
-The config's `map_mode` is only the startup default. `switch_mode` flips the
-running RTAB-Map without touching the database or the frame.
+For accurate internal ICP localization with lower-latency chassis odometry for
+Navigation, use this RTAB-Map config instead of binding external odom:
 
-**Prefer a restart over a runtime switch.** Going from localization back to
-mapping is the risky direction, and the loaded map usually leaves the live view
-when you do it. The web UI shows a standing warning while localized and asks
-for confirmation before that switch. To build a new map, restart the service
-with `map_mode: mapping` instead.
-
-#### Why the loaded map disappears
-
-Nothing is deleted — the map becomes a graph component the published map is
-not assembled from. Four steps, all in RTAB-Map 0.23.x:
-
-1. Entering localization calls `Memory::incrementMapId()`, which opens a new
-   session id and flushes short-term memory. Every load does this, because a
-   load always enters localization.
-2. While localized, each new node is dropped again rather than kept
-   (`moveToTrash(_lastSignature, …)`), so the session id stays put.
-3. Switching back to mapping only flips `Mem/IncrementalMemory` to true.
-   `Memory::addSignatureToStm` links a new node to the previous one **only
-   when their session ids match**, so the first node built after the switch
-   gets no odometry link back into the loaded map. The graph now has two
-   disconnected components.
-4. The published map comes from `Rtabmap::optimizeCurrentMap`, which optimizes
-   the connected component around the current node. The loaded map is in the
-   other component, so it is not in `/map`.
-
-It comes back when RTAB-Map detects a loop closure between the two sessions:
-that link joins the components and the whole map returns. So the switch is
-only safe where relocalization can actually succeed. The database on disk is
-never affected either way.
-
-### Workflows
-
-1. **Build the first map** — start with no `map_id` / `map_mode`, drive the
-   space, `save_map("lab_3f")`.
-2. **Build another map** — restart the service, then drive and save under a new
-   id. Do not load an existing map first.
-3. **Run tasks on a saved map** — start with `map_mode: localization` and
-   `map_id`, or `load_map(id)` on a running service.
-4. **Correct a saved map** — build a fresh session and save under a new id; a
-   published map is immutable.
-
-## RTAB-Map UI
-
-The RTAB-Map viewer starts with every mapping session so the graph, loop
-closures and per-node grids are visible while the robot drives. It needs an X
-server: `scripts/start.sh` forwards the host `DISPLAY` into the container, and
-a session without one logs a line and continues headless. Set
-`MAPPING_ENABLE_VIZ=false` to keep it off on a robot that has a display but no
-operator.
-
-## Web UI (live map + runtime map ops)
-
-A dependency-light operator page (stdlib `http.server` + Pillow) is enabled on
-port `8091` by default; set deployment config `webui_port: 0` to disable it.
-It binds `127.0.0.1` by default because the map controls are unauthenticated.
-An authenticated overlay deployment may explicitly set `webui_host` (or
-`MAPPING_WEBUI_HOST`); otherwise use the local browser or an SSH tunnel.
-
-It runs **inside the mapping bridge process**, so its buttons call the same
-`map_ops` impls the gRPC/MCP capabilities use — no extra round trip — and it
-reads the live `/map` + pose straight off the bridge's rclpy node.
-
-- **Live map canvas** — occupancy grid + robot pose, with **drag-to-pan,
-  wheel-zoom, a 1 m grid, and double-click-to-fit**. Same world-centered
-  view model as scene's web UI (canvas backing-store pinned to display size,
-  so click coordinates are exact).
-- **Save** — snapshot the live map under a `map_id` (writes
-  `rtabmap.db` + `occupancy.png/pgm/yaml` + `meta.yaml`).
-- **Library** — every saved map with a thumbnail; **Load** re-localizes onto
-  it, **Del** removes it from disk.
-- **Mode** — flip **Mapping ⇄ Localization** at runtime; a badge + button
-  highlight shows the mode the service reports, so a mode changed by config,
-  MCP, a load or a reset shows up here too. Localization ⇒ mapping raises a
-  warning first (see *Switching mode at runtime*).
-- **Reset map** — wipe the live SLAM session and rebuild from scratch (for
-  when mapping diverges). Note: the origin resets to the robot's *current*
-  pose, so the rebuilt frame won't match the old map (origin drift).
-- **Set pose estimate** — arm the button, then press where the robot is and
-  drag the way it faces. The heading matters as much as the position: seeding
-  the right spot facing backwards fails to relocalize just as a wrong spot
-  does. The **activity log** records the seeded pose and, a few seconds later,
-  where it converged and how far that is from your estimate.
-- **Live lidar overlay** — the current range returns are drawn on the map in
-  green (2-D scan) and blue (point cloud). This is the check that answers "is
-  localization right": if the returns do not sit on the walls of the map, the
-  pose is wrong. Topics come from whatever Atlas resolved for
-  `robonix/primitive/lidar/lidar` and `robonix/primitive/lidar/lidar3d`, so the
-  overlay follows the deployment's capability bindings. When no 2-D scan
-  capability is bound the page looks for a `LaserScan` on the graph instead and
-  says which one it picked — a robot whose scan is projected downstream from a
-  3-D cloud (and therefore never declared) still gets its overlay. Pin one with
-  `webui_scan_topic` in the deployment config, or `MAPPING_WEBUI_SCAN_TOPIC`.
-  This overlay follows the deployment's capability bindings — a Webots TIAGo shows
-  its 2-D scan, a Ranger with a mid360 shows its cloud, and a deployment with
-  no lidar bound simply has no overlay. Cloud returns are limited to a band
-  around the sensor plane (`MAPPING_WEBUI_CLOUD_Z_BAND`, default 0.35 m) so
-  they can be compared against a 2-D grid, and both are subsampled to
-  `MAPPING_WEBUI_MAX_POINTS` (default 1200).
-
-These are the same operations exposed as runtime **RPC + MCP capabilities**
-(so Pilot can drive them too): `save_map`, `load_map`, `get_pose_candidates`, `pose_estimate`,
-`switch_mode` (the webui adds `reset` + `delete` on top).
-`get_pose_candidates` is slam_toolbox-only; RTAB-Map rejects that query and
-keeps its existing database localization and `/initialpose` behaviour. The
-remaining operations use the selected engine's runtime implementation without
-a redeploy.
-
-> The web UI has no auth — it's a LAN debug tool. Don't expose the port to an
-> untrusted network.
-
-## Layout
-
+```yaml
+algo: rtabmap
+base_frame: base_link
+odom_frame: odom_icp
+navigation_odom_bridge: true
+navigation_odom_topic: /odom
+navigation_odom_frame: odom
+sensor_providers:
+  lidar3d: roof_lidar
 ```
-mapping_rbnx/
-├── package_manifest.yaml                 x86+docker (default)
-├── package_manifest.jetson-docker.yaml   arm64 Jetson + docker
-├── package_manifest.jetson-native.yaml   arm64 Jetson + host ROS2
-├── CAPABILITY.md                         capability surface + config spec
-├── src/mapping_rbnx/atlas_bridge.py      cap registration, sensor discovery, persistence
-├── src/mapping_rbnx/webui.py             operator page server + ROS subscriptions
-├── src/mapping_rbnx/webui_static/        the page itself (index.html, app.js, style.css)
-├── src/mapping_rbnx/map_to_odom_bridge.py optional split-odometry TF bridge
-├── src/mapping_rbnx/odom_bridge_math.py   planar transform and interpolation helpers
-├── launch/rtabmap_2d.launch.py           sensor-agnostic rtabmap launch
-├── scripts/
-│   ├── build.sh                          per-target build
-│   ├── build_ros2_overlay.sh             isolated map interface build
-│   ├── start.sh                          native↔docker dispatch
-│   ├── start_engine.sh                   in-container SLAM launcher
-│   ├── start_native.sh                   host-process launcher
-│   └── save_map.py                       offline map snapshot (pgm/png/pcd/meta)
-└── docker/                               Dockerfile, Dockerfile.jetson, compose
-```
+
+The private odometry is message-only. The chassis owns `odom → base_link`;
+Mapping computes `map → odom` using timestamp-aligned trajectories.
+`odom_frame` must differ from `navigation_odom_frame`, and
+`sensor_providers.odom` must be absent. See [config.spec](config.spec).
+
+## Programmatic use and saved data
+
+Resolve capabilities through Atlas instead of hardcoding ROS/RPC endpoints.
+The common controls are `save_map`, `list_maps`, `load_map`, `pose_estimate` and
+`switch_mode`; `get_pose_candidates` is slam_toolbox-only. Its response includes
+`map_id` and `generation`: reject stale results before submitting a candidate.
+An empty list may mean searching, verification, success or no operator choice;
+use localization status rather than treating it as proof of success.
+
+Named maps are engine-tagged; loading a different engine's map is rejected.
+Saving an existing ID is rejected. Each directory contains `meta.yaml`,
+`occupancy.{pgm,yaml,png}` and engine artifacts (`rtabmap.db` or
+`posegraph.posegraph` + `posegraph.data`); 3D exports depend on engine/input.
+Keep complete directories, including grid-edit revisions and provenance.
+Consumers should track map lifecycle identity/generation when retaining
+coordinates across loads, resets and mapping sessions.
+
+For programmatic calls, check response `ok` and `detail`, then monitor
+asynchronous completion. Advanced session/checkpoint/region controls belong to
+the [Web API implementation](src/mapping_rbnx/webui.py), not new shared RPC contracts. [CAPABILITY.md](CAPABILITY.md) describes the capability
+surface; [config.spec](config.spec) is the full deployment configuration reference.
 
 ## Troubleshooting
 
-- **`/map` never populates** — a provider binding is missing or points to the
-  wrong provider. Check the `[start_engine] rtabmap scan2d=… scan3d=…` line.
-- **`map_mode=localization` errors "no saved map"** — run a `mapping` session
-  with that `map_id` first, and confirm `MAPPING_MAPS_DIR` is the same path
-  (mounted) across runs.
-- **Map origin drifts between runs** — you're in `mapping` mode (origin =
-  boot pose). Use `localization` to re-anchor to the saved map.
-- **`save_map` says "no live rtabmap database found to snapshot"** — nothing
-  has opened a database yet, or the recorded one was removed. The message
-  lists the paths it tried. A service that has been running and mapping always
-  has one; if this appears right after a load, the deployment predates the
-  shared live-database record and should be updated.
-- **The map "disappeared" after switching to mapping mode** — expected, see
-  *Why the loaded map disappears*. It returns on a loop closure with the loaded
-  session; the saved map on disk is intact either way. Build new maps from a
-  restart instead of a runtime switch.
+| Symptom | Check / recovery |
+| --- | --- |
+| No map or scan overlay | Verify provider names and capabilities, startup resolved-topic logs, sensor publishing, ROS domain, clock and TF at scan timestamps. slam_toolbox needs LaserScan, not just PointCloud2. |
+| Scans rejected or no new mapping nodes | Check tilt/full sensor TF, optional height guard, odometry jumps and timestamp order; distinguish scan-gate rejection from normal travel thresholds. |
+| Global localization remains ambiguous | Use distinctive mapped geometry; select position **and heading**, seed manually or restart localization. Do not lower verification thresholds to force a result. |
+| Map visible but robot not ready | Inspect localization status and fresh scans. Checkpoint/region previews and request acceptance do not establish position. |
+| Continuation starts an empty map | Use `mapping_base_map_id` or **Continue mapping**; `map_id` alone is ignored in mapping mode. |
+| No checkpoints listed after restart/load | Try **All history** and confirm the persistent checkpoint directory. Current-session scope intentionally excludes unrelated sessions. |
+| Mapping stopped as suspect | Inspect odometry, scan alignment and graph deformation; restore a verified earlier checkpoint. |
+| Region initialization refused | Start outside the selection on retained **free, known** cells in the cleared preview; use an unedited graph source and reprepare expired selections. |
+| Rebuilt map refuses to save | Inspect connectivity/finalization detail; rescan connections before saving again. Keep the source and checkpoints. |
+| Edited obstacles do not affect Navigation | Use saved-map localization; rebind occupancy capability or update hardcoded `/map` overrides to the navigation grid. RTAB-Map edits are export-only. |
+| Saved map missing or engine mismatch | Confirm `MAPPING_MAPS_DIR`, container mounts, map ID and engine artifacts. Copying occupancy images alone cannot restore a native graph. |
+| RTAB-Map map disappears after mode switch | Revisit a recognizable area for loop closure, or restart/load the saved version; use fresh mapping for a new map. |
+| Graph tools fail to load/build | Rebuild on the target against slam_toolbox 2.6.10 and matching native libraries; do not reuse x86 binaries on Jetson. |
+
+## Further reference
+
+- [Tests](tests/README.md): Python/JavaScript test commands and native CTest entry point.
+
+- [Grid editing](docs/grid-editor.md): revisions, import/export and memory/request limits.
+- [RTAB-Map cost profiling](docs/rtabmap-profiling.md): replay a saved map and record per-stage time and memory as it grows.
+- [Global-localization benchmarks](BENCHMARK.md): datasets and offline evaluation.
+- Code: [map operations](src/mapping_rbnx/map_ops.py), [Web API](src/mapping_rbnx/webui.py), [engine launches](launch), [build/start scripts](scripts).
 
 License: MulanPSL-2.0

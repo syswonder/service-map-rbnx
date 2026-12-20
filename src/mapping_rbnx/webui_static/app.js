@@ -1,3 +1,184 @@
+// Local rebuild shares the main canvas and dock; source preview never changes ROS.
+const LOCAL_REBUILD = {active:false, serial:0, meta:null, image:null, points:[], closed:false,
+  mode:'polygon', anchor:null, preparation:'', previewReady:false, busy:false, generation:null, view:null};
+const lrEl = id => document.getElementById('local-'+id);
+function localMessage(message) { lrEl('status').textContent = message; }
+function localShapeError(points) {
+  if (points.length<3 || points.length>128) return 'Select 3 to 128 vertices.';
+  const cross=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+  const on=(p,a,b)=>Math.abs(cross(a,b,p))<1e-10&&[0,1].every(k=>p[k]>=Math.min(a[k],b[k])-1e-10&&p[k]<=Math.max(a[k],b[k])+1e-10);
+  const hits=(a,b,c,d)=>((cross(a,b,c)*cross(a,b,d)<0&&cross(c,d,a)*cross(c,d,b)<0)||on(c,a,b)||on(d,a,b)||on(a,c,d)||on(b,c,d));
+  let area=0;
+  for(let i=0;i<points.length;i++) {
+    const a=points[i],b=points[(i+1)%points.length],prev=points[(i+points.length-1)%points.length];area+=a[0]*b[1]-b[0]*a[1];
+    if(points.some((p,j)=>j!==i&&p[0]===a[0]&&p[1]===a[1])) return 'Remove duplicate vertices.';
+    if(Math.abs(cross(prev,a,b))<1e-10&&(prev[0]-a[0])*(b[0]-a[0])+(prev[1]-a[1])*(b[1]-a[1])>0)return 'Polygon edges must not overlap.';
+    for(let j=i+2;j<points.length;j++)if(!(i===0&&j===points.length-1)&&hits(a,b,points[j],points[(j+1)%points.length])) return 'Polygon must not self-intersect.';
+  }
+  return Math.abs(area)<1e-8?'Select a region with positive area.':'';
+}
+function localCursor(panning=false) {
+  const s=LOCAL_REBUILD;
+  if(s.active)cv.style.cursor=s.busy?'wait':panning?'grabbing':s.mode==='pan'||s.preparation?'grab':s.closed?'default':'crosshair';
+}
+function layoutLocalRebuild() {
+  const s=LOCAL_REBUILD;
+  document.body.classList.toggle('local-rebuild',s.active);
+  if(s.active){
+    const chrome=document.getElementById('chrome'),dock=document.getElementById('dock');
+    const top=Math.ceil(chrome.getBoundingClientRect().bottom)+10;
+    const narrow=window.innerWidth<=860,on=dock.classList.contains('on');
+    document.body.style.setProperty('--local-map-top',top+'px');
+    document.body.style.setProperty('--local-map-right',(!narrow&&on?Math.ceil(dock.getBoundingClientRect().width)+20:0)+'px');
+    document.body.style.setProperty('--local-map-bottom',(narrow&&on?Math.ceil(dock.getBoundingClientRect().height)+20:0)+'px');
+  }
+  fit();draw();
+}
+function syncLocalRebuild() {
+  const s=LOCAL_REBUILD;
+  lrEl('banner').hidden=!s.active;
+  document.getElementById('tab-localpanel').hidden=!s.active;
+  const locked=s.busy||!!s.preparation;
+  lrEl('prepare').disabled=!s.active||!s.meta||!s.closed||!!localShapeError(s.points)||locked;
+  lrEl('start').disabled=!s.preparation||!s.previewReady||s.busy||!lrEl('ready').checked;
+  lrEl('ready').disabled=!s.previewReady||s.busy;
+  lrEl('preview').hidden=!s.preparation||s.previewReady;
+  lrEl('preview').disabled=s.busy;
+  document.getElementById('local-preview-label').textContent=s.previewReady?'Local rebuild · cleared working preview':s.preparation?'Local rebuild · source preview (cleared preview unavailable)':'Local rebuild · saved source preview';
+  localCursor(typeof drag!=='undefined'&&drag!==null);
+  for(const id of ['mode','undo','clear','finish'])lrEl(id).disabled=locked;
+  lrEl('finish').disabled=locked||s.closed||s.points.length<3;
+  lrEl('exit').disabled=s.busy;
+  lrEl('bounds').textContent=s.points.length?`${s.points.length} vertices · ${s.closed?'closed':'drawing'} · map coordinates (m)`:'No region selected';
+  if(s.active)for(const id of ['btn-pose','btn-reloc','btn-mapping','btn-localization','tool-save','btn-reset']) {
+    const e=document.getElementById(id);if(e)e.disabled=true;
+  }
+}
+function fitLocalRebuild() {
+  const m=LOCAL_REBUILD.meta;if(!m)return;
+  center=[m.origin[0]+m.width*m.resolution/2,m.origin[1]+m.height*m.resolution/2];
+  pxPerM=Math.min((cv.width-32)/(m.width*m.resolution),(cv.height-32)/(m.height*m.resolution))*.95;
+  if(pxPerM<=0)pxPerM=10;userMoved=true;draw();
+}
+async function openLocalRebuild(mapId) {
+  const s=LOCAL_REBUILD;if(s.busy)return;
+  if(MI?.checkpoint_restore?.preview){setStatus('Finish or abandon checkpoint recovery before selecting a local rebuild.');return;}
+  if(!s.active)s.view={center:[...center],pxPerM,userMoved};
+  s.active=true;s.generation=MI?.generation;s.meta=null;s.image=null;s.source=mapId;s.points=[];s.closed=false;s.preparation='';s.previewReady=false;s.anchor=null;
+  const request=++s.serial;s.mode='polygon';lrEl('mode').value='polygon';lrEl('ready').checked=false;
+lrEl('source').textContent='Source map: '+mapId;
+  setPoseArmed(false);drag=null;document.getElementById('tab-localpanel').hidden=false;togglePanel('localpanel');
+  document.getElementById('maphint').textContent='Local rebuild preview · click vertices · right-drag = pan · wheel = zoom · Esc = back to live map';localMessage('Loading saved source map. Live pose and scan overlays are hidden.');syncLocalRebuild();draw();
+  try {
+    const response=await fetch('/api/editor/meta?'+new URLSearchParams({map_id:mapId}));const meta=await response.json();
+    if(!response.ok||!meta.width)throw Error(meta.detail||'Cannot load map');
+    if(meta.version!=='original')throw Error('This map has grid edits. Choose an unedited native map.');
+    if(Math.abs(meta.origin[2])>1e-8)throw Error('Only axis-aligned maps are supported.');
+    const image=new Image();image.src='/api/maps/'+encodeURIComponent(mapId)+'/preview.png';await image.decode();
+    if(!s.active||request!==s.serial)return;
+    s.meta=meta;s.image=image;fitLocalRebuild();localMessage('Click vertices, then Close polygon. Use Pan or right-drag to move the view; scroll to zoom.');
+  } catch(error){if(request===s.serial)localMessage(error.message);}
+  finally {if(request===s.serial)syncLocalRebuild();}
+}
+function exitLocalRebuild() {
+  const s=LOCAL_REBUILD;if(s.busy)return;
+  s.active=false;s.serial++;s.anchor=null;s.meta=null;s.image=null;s.points=[];s.closed=false;s.preparation='';s.previewReady=false;lrEl('ready').checked=false;
+  if(s.view){center=s.view.center;pxPerM=s.view.pxPerM;userMoved=s.view.userMoved;s.view=null;}
+  lrEl('banner').hidden=true;document.getElementById('tab-localpanel').hidden=true;cv.style.cursor='grab';
+  document.getElementById('maphint').textContent='drag = pan · wheel = zoom · double-click = fit · green = live lidar returns';
+  layoutLocalRebuild();renderCheckpointRestore(MI?.checkpoint_restore);const reset=document.getElementById('btn-reset');if(reset)reset.disabled=false;
+  if(paneOpen('localpanel'))closeDock();draw();
+}
+function localModeChanged() {
+  const s=LOCAL_REBUILD;if(s.busy||s.preparation)return;
+  const mode=lrEl('mode').value;s.mode=mode;s.anchor=null;
+  if(mode!=='pan'){s.points=[];s.closed=false;}
+  syncLocalRebuild();draw();
+}
+function clearLocalRegion() {if(LOCAL_REBUILD.busy||LOCAL_REBUILD.preparation)return;LOCAL_REBUILD.points=[];LOCAL_REBUILD.closed=false;LOCAL_REBUILD.anchor=null;lrEl('ready').checked=false;syncLocalRebuild();draw();}
+function undoLocalVertex() {if(LOCAL_REBUILD.busy||LOCAL_REBUILD.preparation)return;LOCAL_REBUILD.closed=false;LOCAL_REBUILD.points.pop();syncLocalRebuild();draw();}
+function finishLocalPolygon() {
+  const s=LOCAL_REBUILD;if(s.busy||s.preparation)return;
+  const error=localShapeError(s.points);if(error){localMessage(error);return;}
+  s.closed=true;localMessage('Region selected. Prepare a temporary rebuild; the original map is preserved.');syncLocalRebuild();draw();
+}
+function localCanvasDown(e) {
+  const s=LOCAL_REBUILD;if(!s.active)return false;
+  if(e.button===2||s.mode==='pan'||s.preparation)return false;
+  if(e.button!==0)return true;
+  if(!s.meta||s.busy||s.preparation||s.closed)return true;
+  const p=p2w(...pt(e)),m=s.meta;
+  if(p[0]<m.origin[0]||p[1]<m.origin[1]||p[0]>m.origin[0]+m.width*m.resolution||p[1]>m.origin[1]+m.height*m.resolution)return true;
+  if(s.mode==='rectangle'){s.anchor=p;s.points=[p,p,p,p];}
+  else if(s.points.length<128)s.points.push(p);
+  syncLocalRebuild();draw();return true;
+}
+function localCanvasMove(e) {
+  const s=LOCAL_REBUILD;if(!s.active||!s.anchor)return false;
+  const m=s.meta,p=p2w(...pt(e));p[0]=Math.max(m.origin[0],Math.min(m.origin[0]+m.width*m.resolution,p[0]));p[1]=Math.max(m.origin[1],Math.min(m.origin[1]+m.height*m.resolution,p[1]));
+  const a=s.anchor;s.points=[[a[0],a[1]],[p[0],a[1]],[p[0],p[1]],[a[0],p[1]]];draw();return true;
+}
+function localCanvasUp() {if(!LOCAL_REBUILD.anchor)return false;LOCAL_REBUILD.anchor=null;finishLocalPolygon();return true;}
+function drawLocalRebuild() {
+  const s=LOCAL_REBUILD,m=s.meta;
+  if(s.image&&m){const p=w2p(m.origin[0],m.origin[1]+m.height*m.resolution);cx.imageSmoothingEnabled=false;cx.drawImage(s.image,p[0],p[1],m.width*m.resolution*pxPerM,m.height*m.resolution*pxPerM);}
+  if(!s.points.length)return;
+  cx.save();cx.strokeStyle='#ffb454';cx.fillStyle='rgba(255,180,84,.20)';cx.lineWidth=2;cx.beginPath();
+  s.points.forEach((p,i)=>{const q=w2p(...p);i?cx.lineTo(...q):cx.moveTo(...q);});
+  if(s.closed){cx.closePath();if(!s.previewReady)cx.fill();}cx.stroke();
+  s.points.forEach((p,i)=>{const q=w2p(...p);cx.beginPath();cx.arc(...q,4,0,Math.PI*2);cx.fillStyle='#ffb454';cx.fill();cx.font='12px system-ui';cx.fillText(String(i+1),q[0]+7,q[1]-7);});cx.restore();
+}
+async function prepareLocalRebuild() {
+  const s=LOCAL_REBUILD;if(s.busy||s.preparation||!s.closed||localShapeError(s.points))return;
+  if(s.generation != null && s.generation !== MI?.generation){localMessage('Map context changed. Reopen local rebuild.');return;}
+  const serial=s.serial, points=s.points.map(p=>[...p]), source=s.source;
+  if(!(await askConfirm('Prepare local rebuild?','Source: '+source+'. Historical rays intersecting this region will be cleared in a temporary working copy. No map is added to Maps. Save the final map after rescanning.',{yes:'Prepare rebuild'})))return;
+  if(!s.active||s.busy||s.preparation||!s.closed||s.serial!==serial||JSON.stringify(s.points)!==JSON.stringify(points)){localMessage('Selection changed. Review the region and confirm again.');return;}
+  s.busy=true;syncLocalRebuild();localMessage('Preparing and validating a temporary working copy...');
+  try {
+    const result=await mappingPost('/api/mapping/local_update',{base_map_id:source,polygon:points});
+    if(!result?.ok)throw Error(result?.detail||'Rebuild preparation failed');
+    if(result.temporary!==true||!result.preparation_id)throw Error('Restart the mapping service to enable temporary rebuilds.');
+    s.preparation=result.preparation_id;s.previewReady=false;lrEl('ready').checked=false;
+    await loadPreparedLocalPreview();
+  } catch(error){localMessage(error.message);}
+  finally{s.busy=false;syncLocalRebuild();}
+}
+async function loadPreparedLocalPreview() {
+  const s=LOCAL_REBUILD,serial=s.serial,token=s.preparation;if(!s.active||!token)return;
+  localMessage('Loading the cleared working preview...');
+  try {
+    const url='/api/mapping/local_update/preview?'+new URLSearchParams({preparation_id:token});
+    const response=await fetch(url),meta=await response.json().catch(()=>({}));
+    if(!response.ok||!meta.width||meta.preview!=='prepared')throw Error(meta.detail||'Cleared preview unavailable; restart the updated mapping service and prepare again.');
+    const image=new Image();image.src=url+'&image=1';await image.decode();
+    if(!s.active||s.serial!==serial||s.preparation!==token)return;
+    s.meta=meta;s.image=image;s.previewReady=true;
+    localMessage('Cleared working preview ready: gray is unknown space. No map was saved. Place the robot in retained known free space, confirm, then localize and rescan.');
+    syncLocalRebuild();layoutLocalRebuild();
+  } catch(error){
+    if(s.active&&s.serial===serial&&s.preparation===token){s.previewReady=false;localMessage('Preparation exists, but the cleared preview could not load: '+error.message);syncLocalRebuild();}
+  }
+}
+async function startLocalRebuild() {
+  const s=LOCAL_REBUILD;if(!s.active||s.busy||!s.preparation||!s.previewReady||!lrEl('ready').checked)return;
+  if(s.generation != null && s.generation !== MI?.generation){localMessage('Map context changed. Reopen local rebuild.');return;}
+  s.busy=true;syncLocalRebuild();const preparation=s.preparation;
+  try {
+    const result=await mappingPost('/api/mapping/start',{preparation_id:preparation,position_confirmed:true});
+    if(!result?.ok)throw Error(result?.detail||'Mapping start failed');
+    s.busy=false;exitLocalRebuild();setStatus(result.detail||'Local rebuild localization started.');await poll();
+  } catch(error){localMessage(error.message);}
+  finally{s.busy=false;syncLocalRebuild();}
+}
+
+// End of main-canvas local rebuild controls.
+
+let CHECKPOINT_REQUEST = 0;
+let CHECKPOINT_CONTEXT = "";
+let checkpointListKey = null;
+let checkpointLoading = false;
+let checkpointRefreshPending = false;
 // Bootstrap 5.3 dark theme. The page is served as a fragment with no <html>
 // tag of its own, so the attribute is set here rather than in the markup.
 document.documentElement.setAttribute("data-bs-theme", "dark");
@@ -18,6 +199,12 @@ let OPENED_CANDIDATE_RUN = null;
 let CANDIDATE_SIGNATURE = "";
 let POLL_SEQUENCE = 0;
 let POLL_APPLIED = 0;
+let MAP_IMAGE_SEQUENCE = 0;
+let MAP_IMAGE_APPLIED = 0;
+let MAP_IMAGE_GENERATION = 0;
+let MAP_VIEW_KEY = "";
+let RESTORE_TOKEN = "";
+let RESTORE_CONFIRMING = false;
 
 function localizationProgress() {
   const loc = CURLOC || {};
@@ -35,7 +222,7 @@ function localizationProgress() {
   const phase = loc.phase || "idle";
   const [title, detail] = progress[phase] || progress.idle;
   return {key: phase, title: phase === "choosing" && CANDIDATES.length ? title + " · " + CANDIDATES.length + " candidates" : title,
-    detail: phase === "choosing" && loc.filter_state === "stopped" ? loc.detail : detail,
+    detail: (phase === "failed" || (phase === "choosing" && loc.filter_state === "stopped")) && loc.detail ? loc.detail : detail,
     busy: ["restarting", "searching", "verifying", "starting"].includes(phase),
     since: (loc.phase_started_at || loc.started_at || 0) * 1000,
     action: phase === "choosing" && CANDIDATES.length > 0};
@@ -44,7 +231,7 @@ function localizationProgress() {
 function renderLocalizationProgress() {
   const panel = document.getElementById("loc-progress");
   if (!panel) return;
-  panel.hidden = CURENGINE !== "slam_toolbox" || CURMODE !== "localization";
+  panel.hidden = CURENGINE !== "slam_toolbox" || CURMODE !== "localization" || MI?.checkpoint_restore?.state === "waiting_for_position";
   if (panel.hidden) return;
   const p = localizationProgress();
   panel.dataset.state = p.key;
@@ -72,10 +259,11 @@ function applyTrust() {
   el.classList.add("on");
   el.classList.remove("ok", "suspect", "stale", "unknown");
   el.classList.add(t.verdict);
-  // The median of the recent readings, not the latest one: a single scan
-  // dips whenever someone walks past the robot.
+  // Current SLAM evidence is a majority of independent scan-time-aligned
+  // observations. The long historical median is only a trend.
   const pct = t.fit != null ? Math.round(t.fit * 100) + "%" : "—";
   const gate = Math.round((t.threshold ?? 0) * 100) + "%";
+  const evidenceLabel = t.method === "scan_time_batch" ? "aligned scan evidence" : "laser";
   const icon = document.getElementById("trusticon");
   const text = document.getElementById("trusttext");
   if (t.verdict == "ok") {
@@ -84,21 +272,21 @@ function applyTrust() {
       " of scored returns hit walls (recent median, threshold " + gate + "). Several poses can match in a corridor.";
   } else if (t.verdict == "stale") {
     icon.textContent = "!";
-    text.textContent = "The pose has not passed live verification. See localization progress below.";
+    text.textContent = t.detail || "Synchronized localization evidence is unavailable. See localization progress below.";
   } else if (t.verdict == "suspect") {
     icon.textContent = "!";
     text.innerHTML = t.withdrawn
-      ? "<b>Map frame withdrawn</b> — only " + pct +
-        " of scored returns hit mapped walls. Navigation and recording are " +
-        "stopped until this is settled; relocalizing."
+      ? "<b>Recovery requested</b> — only " + pct +
+        " of the " + evidenceLabel + " matches mapped walls; relocalizing."
       : "<b>Low laser agreement with mapped walls</b> — only " + pct +
         " of scored returns hit walls (needs " + gate +
         "). The map frame is withdrawn if this holds.";
   } else {
     icon.textContent = "?";
-    text.innerHTML = "<b>Localization unverified</b> — " + (t.detail || "no evidence either way");
+    text.textContent = "Localization unverified — " + (t.detail || "no evidence either way");
   }
-  el.title = t.detail || "";
+  el.title = (t.detail || "") + (t.method === "scan_time_batch"
+    ? ` Current evidence: ${t.evidence_samples} independent aligned scans; recent trend: ${t.smoothed_fit == null ? "unknown" : Math.round(t.smoothed_fit * 100) + "%"}.` : "");
 }
 
 // The live geometry lives in its own chip: it is the one string on the page
@@ -115,8 +303,7 @@ function fit() {
   if (cv.height != cv.clientHeight) cv.height = cv.clientHeight;
 }
 window.addEventListener("resize", () => {
-  fit();
-  draw();
+  layoutLocalRebuild();
 });
 fit();
 let MI = null,
@@ -131,16 +318,38 @@ function w2p(x, y) {
 function p2w(sx, sy) {
   return [center[0] + (sx - cv.width / 2) / pxPerM, center[1] - (sy - cv.height / 2) / pxPerM];
 }
+let pendingMapGeneration = -1;
 function reloadMapImg() {
+  if (!MI?.has_map || pendingMapGeneration === MAP_IMAGE_GENERATION) return;
+  const restore = MI.checkpoint_restore;
+  const preview = restore?.preview && restore.session_id && restore.checkpoint_id;
+  if (preview && mapImg) return;
+  pendingMapGeneration = MAP_IMAGE_GENERATION;
+  const request = ++MAP_IMAGE_SEQUENCE;
+  const generation = MAP_IMAGE_GENERATION;
   let i = new Image();
+  const finish = () => {
+    if (pendingMapGeneration === generation) pendingMapGeneration = -1;
+  };
   i.onload = () => {
+    finish();
+    if (generation !== MAP_IMAGE_GENERATION || request < MAP_IMAGE_APPLIED) return;
+    MAP_IMAGE_APPLIED = request;
     mapImg = i;
     draw();
   };
-  i.onerror = () => {};
-  i.src = "/api/map.png?" + Date.now();
+  i.onerror = () => {
+    if (preview && i.src.includes("/checkpoints/preview.png")) {
+      i.src = "/api/map.png?" + Date.now();
+    } else finish();
+  };
+  i.src = preview
+    ? "/api/checkpoints/preview.png?" + new URLSearchParams({
+        session_id: restore.session_id, checkpoint_id: restore.checkpoint_id})
+    : "/api/map.png?" + Date.now();
 }
 function fitView() {
+  if (LOCAL_REBUILD.active) { fitLocalRebuild(); return; }
   if (!MI) return;
   userMoved = false;
   fit();
@@ -157,6 +366,7 @@ function fitView() {
 function draw() {
   fit();
   cx.clearRect(0, 0, cv.width, cv.height);
+  if (LOCAL_REBUILD.active) { drawLocalRebuild(); return; }
   if (!MI) {
     cx.fillStyle = "#5a6172";
     cx.font = "13px system-ui";
@@ -199,14 +409,14 @@ function draw() {
   // range overlay: what the robot sees right now, in map coordinates. If these
   // returns do not sit on the walls of the underlay, localization is off — which
   // is the whole reason for drawing them.
-  if (RANGE.cloud && RANGE.cloud.pts && RANGE.cloud.pts.length) {
+  if (!MI?.checkpoint_restore?.preview && RANGE.cloud && RANGE.cloud.pts && RANGE.cloud.pts.length) {
     cx.fillStyle = "rgba(80,180,230,0.45)";
     for (const q of RANGE.cloud.pts) {
       let p = w2p(q[0], q[1]);
       cx.fillRect(p[0] - 1, p[1] - 1, 2, 2);
     }
   }
-  if (RANGE.scan && RANGE.scan.pts && RANGE.scan.pts.length) {
+  if (!MI?.checkpoint_restore?.preview && RANGE.scan && RANGE.scan.pts && RANGE.scan.pts.length) {
     cx.fillStyle = "#39d353";
     for (const q of RANGE.scan.pts) {
       let p = w2p(q[0], q[1]);
@@ -317,6 +527,7 @@ let drag = null,
   POSEMODE = false,
   poseDrag = null;
 cv.addEventListener("mousedown", (e) => {
+  if (localCanvasDown(e)) return;
   if (POSEMODE && MI) {
     let w = p2w(...pt(e));
     poseDrag = { x0: w[0], y0: w[1], x1: w[0], y1: w[1] };
@@ -324,16 +535,20 @@ cv.addEventListener("mousedown", (e) => {
     return;
   }
   drag = pt(e);
+  localCursor(true);
   moved = 0;
 });
 window.addEventListener("mouseup", () => {
+  if (localCanvasUp()) return;
   if (poseDrag) {
     finishPose();
     return;
   }
   drag = null;
+  localCursor();
 });
 window.addEventListener("mousemove", (e) => {
+  if (localCanvasMove(e)) return;
   if (poseDrag) {
     let w = p2w(...pt(e));
     poseDrag.x1 = w[0];
@@ -364,7 +579,8 @@ cv.addEventListener(
   },
   { passive: false },
 );
-cv.addEventListener("dblclick", () => fitView());
+cv.addEventListener("dblclick", () => { if (!LOCAL_REBUILD.active) fitView(); });
+cv.addEventListener("contextmenu", e => { if (LOCAL_REBUILD.active) e.preventDefault(); });
 // Pose estimate is armed explicitly and set by dragging: press where the robot
 // is, drag the way it faces, release. A heading matters as much as a position —
 // seeding the right spot facing backwards makes relocalization fail the same
@@ -384,12 +600,14 @@ function setPoseArmed(on) {
   draw();
 }
 function togglePose() {
+  if (LOCAL_REBUILD.active) return;
   setPoseArmed(!POSEMODE);
   setStatus(
     POSEMODE ? "press where the robot is, then drag the way it faces" : "pose estimate cancelled",
   );
 }
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && LOCAL_REBUILD.active) { exitLocalRebuild(); return; }
   if (e.key == "Escape" && POSEMODE) {
     setPoseArmed(false);
     setStatus("pose estimate cancelled");
@@ -436,6 +654,66 @@ async function finishPose() {
   ).json();
   setStatus(r.detail || "seeded");
 }
+function updateRestoreConfirmation() {
+  const ack = document.getElementById("restore-position-ready");
+  const button = document.getElementById("restore-confirm");
+  if (button) button.disabled = !RESTORE_TOKEN || !ack?.checked || RESTORE_CONFIRMING;
+}
+
+function renderCheckpointRestore(restore) {
+  const panel = document.getElementById("checkpoint-restore");
+  if (!panel) return;
+  const waiting = restore?.state === "waiting_for_position";
+  const token = waiting ? restore.token : "";
+  if (token !== RESTORE_TOKEN) {
+    RESTORE_TOKEN = token;
+    document.getElementById("restore-position-ready").checked = false;
+    if (waiting) {
+      RANGE = {};
+      setPoseArmed(false);
+      userMoved = false;
+      fitView();
+    }
+  }
+  panel.hidden = !waiting;
+  if (waiting) {
+    document.getElementById("checkpoint-restore-detail").textContent =
+      `Checkpoint ${restore.checkpoint_id.slice(0, 12)} · ${restore.graph.nodes} nodes. A preview does not indicate a localized robot.`;
+  }
+  for (const id of ["btn-reloc", "btn-pose", "btn-mapping", "btn-localization"]) {
+    const button = document.getElementById(id);
+    if (button) button.disabled = waiting;
+  }
+  const save = document.getElementById("tool-save");
+  if (save) save.disabled = !!restore?.preview;
+  updateRestoreConfirmation();
+}
+
+async function confirmCheckpointRestore() {
+  if (!RESTORE_TOKEN || RESTORE_CONFIRMING || !document.getElementById("restore-position-ready").checked) return;
+  const token = RESTORE_TOKEN;
+  RESTORE_CONFIRMING = true;
+  updateRestoreConfirmation();
+  try {
+    await runExclusive("Starting checkpoint localization", "Verify the robot pose using live scans, then resume mapping.",
+      () => mappingPost("/api/checkpoints/restore/confirm", {token, position_confirmed: true}));
+  } finally {
+    RESTORE_CONFIRMING = false;
+    renderCheckpointRestore(MI?.checkpoint_restore);
+  }
+}
+
+function renderMappingHealth(health) {
+  const panel = document.getElementById("mapping-alert");
+  if (!panel) return;
+  panel.hidden = !health || health.level === "ok";
+  if (panel.hidden) return;
+  panel.dataset.level = health.level;
+  document.getElementById("mapping-alert-title").textContent = health.title || "Mapping status warning";
+  document.getElementById("mapping-alert-detail").textContent = health.detail || "";
+  document.getElementById("mapping-alert-action").textContent = health.action || "";
+}
+
 async function poll() {
   try {
     const request = ++POLL_SEQUENCE;
@@ -443,6 +721,18 @@ async function poll() {
     if (request < POLL_APPLIED) return;
     POLL_APPLIED = request;
     MI = s;
+    if (LOCAL_REBUILD.active && LOCAL_REBUILD.generation == null) LOCAL_REBUILD.generation = s.generation;
+    if (LOCAL_REBUILD.active && LOCAL_REBUILD.generation != null && LOCAL_REBUILD.generation !== s.generation && !LOCAL_REBUILD.busy) { exitLocalRebuild(); setStatus("Map context changed; local selection closed."); }
+    const restoreView = s.checkpoint_restore;
+    const viewKey = [s.engine, s.generation, s.map_id,
+      restoreView?.preview ? "checkpoint:" + restoreView.session_id + ":" + restoreView.checkpoint_id : "live"].join("|");
+    if (viewKey !== MAP_VIEW_KEY) {
+      MAP_VIEW_KEY = viewKey;
+      MAP_IMAGE_GENERATION++;
+      mapImg = null;
+      AUTOFITTED = false;
+      if (s.has_map) reloadMapImg();
+    }
     if (s.mode) CURMODE = s.mode;
     CURENGINE = s.engine || "";
     CURLOCALIZER = s.localizer || "";
@@ -453,10 +743,18 @@ async function poll() {
     if (candidateTool) candidateTool.hidden = s.engine !== "slam_toolbox";
     syncCandidates(s);
     applyMode();
+    renderCheckpointState(s.mapping_session);
+    renderMappingHealth(s.mapping_health || (s.engine === "slam_toolbox" ? {
+      level: "warning", title: "Mapping protection status unavailable",
+      detail: "Restart the mapping service to enable status reporting. Refreshing this page does not update the running backend."
+    } : null));
     applyTrust();
+    renderCheckpointRestore(s.checkpoint_restore);
+    if (LOCAL_REBUILD.active) syncLocalRebuild();
     setPose(
       s.has_map
         ? "map " +
+            (s.map_id ? s.map_id + " · " : "") +
             s.width +
             "×" +
             s.height +
@@ -485,11 +783,171 @@ async function poll() {
   } catch (e) {
     STALE = true;
     setStatus("disconnected");
+    if (CURENGINE === "slam_toolbox") {
+      const previous = MI?.mapping_health;
+      renderMappingHealth(previous?.level === "error" ? {...previous,
+        action: (previous.action || "") + " The latest status is temporarily unavailable."} : {
+        level: "warning", title: "Cannot read the latest mapping status",
+        detail: "The map may be outdated. Check the mapping service connection."});
+    }
     renderLocalizationProgress();
   }
 }
 setInterval(poll, 1000);
 poll();
+
+function checkpointKey(session) {
+  return JSON.stringify([MI?.generation, session?.session_id, session?.last_checkpoint?.checkpoint_id]);
+}
+
+function renderCheckpointState(session) {
+  // A queued save has no new ID yet. Refresh only after it actually commits.
+  if (session?.supported && paneOpen("checkpointpanel") && checkpointKey(session) !== checkpointListKey) {
+    loadCheckpoints();
+  }
+  const supported = !!session?.supported;
+  for (const id of ["tool-checkpoints", "tab-checkpointpanel", "new-mapping", "checkpoint-status"]) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = !supported;
+  }
+  if (!supported) return;
+  const autoSave = session.checkpoint_auto_save !== false;
+  const manualPolicy = "Auto-save off. Use Save checkpoint now to create a recovery point.";
+  if (MI?.checkpoint_restore?.preview) {
+    const waiting = MI.checkpoint_restore.state === "waiting_for_position";
+    document.getElementById("checkpoint-status").textContent = waiting ? "Checkpoint restore: waiting for placement confirmation" : "Checkpoint restore: localizing";
+    document.getElementById("checkpoint-policy").textContent = autoSave
+      ? "Mapping and automatic checkpoints resume after localization verification succeeds."
+      : "Mapping resumes after localization verification. " + manualPolicy;
+    return;
+  }
+  const last = session.last_checkpoint;
+  const text = session.error ? "Checkpoint error: " + session.error
+    : session.state === "saving" ? "Saving checkpoint · mapping continues"
+    : !autoSave ? "Auto-save off" + (last ? " · last checkpoint " + new Date(last.created_at * 1000).toLocaleTimeString() : "")
+    : `${(session.new_area_m2 || 0).toFixed(1)} / ${session.area_threshold_m2} m² new · ${last ? "checkpoint " + new Date(last.created_at * 1000).toLocaleTimeString() : "no checkpoint yet"}`;
+  document.getElementById("checkpoint-status").textContent = text;
+  document.getElementById("checkpoint-policy").textContent = autoSave
+    ? `Auto-save after ${session.area_threshold_m2} m² newly known area, at least ${session.min_interval_s}s between saves.`
+    : manualPolicy;
+}
+
+async function mappingPost(path, body) {
+  const out = await (await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})).json();
+  setStatus(out.detail || (out.ok ? "accepted" : "failed"));
+  await poll();
+  return out;
+}
+
+async function doContinueMapping(mapId) {
+  await runExclusive(`Preparing continued mapping: ${mapId}`, `Checking saved map ${mapId}; initial localization must pass before mapping starts.`,
+    () => mappingPost("/api/mapping/start", {base_map_id: mapId}));
+}
+
+async function doNewMapping() {
+  if (!(await askConfirm("Start a new mapping session?", "The live graph is replaced. Saved maps and checkpoints are kept.", {danger: true, yes: "New session"}))) return;
+  await runExclusive("Starting mapping", "Starting from an empty graph.",
+    () => mappingPost("/api/mapping/start", {}));
+}
+
+async function doCheckpoint() {
+  await mappingPost("/api/checkpoints/create", {});
+}
+
+function checkpointRestoreSupported() {
+  return !!MI?.checkpoint_restore;
+}
+
+async function loadCheckpoints() {
+  checkpointListKey = checkpointKey(MI?.mapping_session);
+  CHECKPOINT_CONTEXT = "";
+  const request = ++CHECKPOINT_REQUEST;
+  const scope = document.getElementById("checkpoint-scope").value;
+  const list = document.getElementById("checkpoint-list");
+  // Hide stale cards immediately while switching scope or awaiting fresh data.
+  list.replaceChildren();
+  document.getElementById("checkpoint-context").textContent = "Loading checkpoints...";
+  // Coalesce scope, map and save changes while a slow request is in flight.
+  if (checkpointLoading) {
+    checkpointRefreshPending = true;
+    return;
+  }
+  checkpointLoading = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+  const out = await (await fetch("/api/checkpoints?" + new URLSearchParams({scope}),
+    {signal: controller.signal})).json();
+  if (request !== CHECKPOINT_REQUEST || scope !== document.getElementById("checkpoint-scope").value) return;
+  if (!out.ok) throw new Error(out.detail || "Cannot load checkpoints");
+  if (!out.context || out.scope !== scope) throw new Error("Restart the mapping service to enable scoped checkpoint lists.");
+  const context = out.context || {};
+  if (MI && context.generation !== MI.generation) {
+    // Retry after the next successful state poll, including on the first open.
+    checkpointListKey = null;
+    document.getElementById("checkpoint-context").textContent = "Map changed. Waiting for current status.";
+    return;
+  }
+  CHECKPOINT_CONTEXT = JSON.stringify(context);
+  document.getElementById("checkpoint-context").textContent =
+    scope === "all" ? "All historical sessions. Check the source before restoring." :
+    `Map: ${context.map_id || "Unnamed / live"} · Session: ${(scope === "parent" ? context.parent_session_id : context.session_id) || "none"}`;
+  for (const checkpoint of out.checkpoints || []) {
+    const card = document.createElement("div");
+    card.className = "mapitem";
+    const preview = document.createElement("img");
+    preview.loading = "lazy";
+    preview.alt = "Checkpoint map";
+    preview.src = "/api/checkpoints/preview.png?" + new URLSearchParams({session_id: checkpoint.session_id, checkpoint_id: checkpoint.checkpoint_id});
+    const info = document.createElement("div");
+    info.className = "mi";
+    info.textContent = `Map: ${checkpoint.base_map_id || "Unnamed / live"} · Session: ${checkpoint.session_id} · ${new Date(checkpoint.created_at * 1000).toLocaleString()} · ${checkpoint.reason} · ${checkpoint.graph.nodes} nodes · capture ${checkpoint.capture_ms.toFixed(0)} ms`;
+    if (checkpoint.restored_from) {
+      info.textContent += ` · Restored from session: ${checkpoint.restored_from.session_id}`;
+    }
+    const restore = document.createElement("button");
+    restore.className = "btn sm";
+    restore.textContent = "Restore and preview";
+    restore.disabled = !checkpointRestoreSupported();
+    restore.title = restore.disabled ? "Restart the mapping service first. The running backend does not support placement confirmation." : "";
+    restore.onclick = async () => {
+      if (!checkpointRestoreSupported()) {
+        setStatus("Restart the mapping service first to prevent the old backend from localizing before placement confirmation.");
+        return;
+      }
+      if (CHECKPOINT_CONTEXT !== JSON.stringify(context) || request !== CHECKPOINT_REQUEST ||
+          (MI && context.generation !== MI.generation)) {
+        setStatus("Checkpoint context changed. Refresh the list before restoring."); return;
+      }
+      const source = `Source map: ${checkpoint.base_map_id || "Unnamed / live"}. Session: ${checkpoint.session_id}. `;
+      if (!(await askConfirm("Restore this checkpoint?", source + "Unsaved mapping progress will be replaced. The checkpoint map will be displayed first. Localization waits for your robot placement confirmation.", {danger: true, yes: "Restore and preview"}))) return;
+      if (CHECKPOINT_CONTEXT !== JSON.stringify(context) || request !== CHECKPOINT_REQUEST ||
+          (MI && context.generation !== MI.generation) ||
+          scope !== document.getElementById("checkpoint-scope").value) {
+        setStatus("Checkpoint context changed. Review the list and confirm again."); return;
+      }
+      const result = await runExclusive("Preparing checkpoint preview", "Validating the native map, then waiting for robot placement confirmation.",
+        () => mappingPost("/api/checkpoints/restore", {session_id: checkpoint.session_id, checkpoint_id: checkpoint.checkpoint_id}));
+      if (result?.ok) closeDock();
+    };
+    card.append(preview, info, restore);
+    list.appendChild(card);
+  }
+  if (!list.children.length) list.textContent = out.detail || "No checkpoints in this scope.";
+  } catch (error) {
+    if (request !== CHECKPOINT_REQUEST) return;
+    list.replaceChildren();
+    document.getElementById("checkpoint-context").textContent = "Cannot load checkpoints: " + error.message;
+  } finally {
+    clearTimeout(timeout);
+    checkpointLoading = false;
+    if (checkpointRefreshPending) {
+      checkpointRefreshPending = false;
+      if (paneOpen("checkpointpanel")) loadCheckpoints();
+    }
+  }
+}
+
 async function loadLib() {
   let m = await (await fetch("/api/maps")).json();
   let el = document.getElementById("lib");
@@ -511,6 +969,18 @@ async function loadLib() {
       edit.href = "/editor?map_id=" + encodeURIComponent(x.map_id);
       edit.textContent = "Edit grid";
       d.querySelector(".acts").appendChild(edit);
+    }
+    if (CURENGINE === "slam_toolbox" && x.loadable_here) {
+      const resume = document.createElement("button");
+      resume.className = "btn sm";
+      resume.textContent = "Continue mapping";
+      resume.onclick = () => doContinueMapping(x.map_id);
+      d.querySelector(".acts").appendChild(resume);
+      const local = document.createElement("button");
+      local.className = "btn sm";
+      local.onclick = () => openLocalRebuild(x.map_id);
+      local.textContent = "Local rebuild";
+      d.querySelector(".acts").appendChild(local);
     }
     el.appendChild(d);
   }
@@ -584,27 +1054,31 @@ function togglePanel(id) {
   const already = pane.classList.contains("on") && dock.classList.contains("on");
   for (const p of document.querySelectorAll(".pane")) p.classList.remove("on");
   for (const t of document.querySelectorAll(".tab")) t.classList.remove("on");
-  for (const b of ["tool-save", "tool-library", "tool-candidates", "tool-log"]) {
+  for (const b of ["tool-save", "tool-library", "tool-candidates", "tool-log", "tool-checkpoints"]) {
     const el = document.getElementById(b);
     if (el) el.classList.remove("active");
   }
   if (already) {
     dock.classList.remove("on");
+    layoutLocalRebuild();
     return;
   }
   dock.classList.add("on");
   pane.classList.add("on");
   const tab = document.getElementById("tab-" + id);
   if (tab) tab.classList.add("on");
-  const tool = { savepanel: "tool-save", libpanel: "tool-library", candidatepanel: "tool-candidates", logpanel: "tool-log" }[id];
+  const tool = { savepanel: "tool-save", libpanel: "tool-library", candidatepanel: "tool-candidates", logpanel: "tool-log", checkpointpanel: "tool-checkpoints" }[id];
   if (tool) document.getElementById(tool).classList.add("active");
+  layoutLocalRebuild();
   if (id == "libpanel") loadLib();
   if (id == "logpanel") loadLog();
+  if (id == "checkpointpanel") loadCheckpoints();
   if (id == "savepanel") document.getElementById("saveid").focus();
 }
 
 function closeDock() {
   document.getElementById("dock").classList.remove("on");
+  layoutLocalRebuild();
   for (const p of document.querySelectorAll(".pane")) p.classList.remove("on");
   for (const t of document.querySelectorAll(".tab")) t.classList.remove("on");
   for (const b of ["tool-save", "tool-library", "tool-candidates", "tool-log"]) {
@@ -706,7 +1180,7 @@ async function doLoad(id) {
     return;
   let r = await runExclusive(
     "Loading map “" + id + "”…",
-    "The saved database is copied to a runtime file, RTAB-Map switches onto it, and the map is republished. Watch the green scan afterwards to see whether it relocalized.",
+    CURENGINE === "slam_toolbox" ? "The robot will initialize its position on this saved map. Choose Continue mapping to extend it." : "The saved database is copied to a runtime file, RTAB-Map switches onto it, and the map is republished. Watch the green scan afterwards to see whether it relocalized.",
     async () =>
       await (
         await fetch("/api/load", {
@@ -726,7 +1200,7 @@ async function doSwitch(mode) {
   // transition that can destroy work: it resumes building from wherever the
   // robot currently believes it is, so if relocalization has not converged on
   // the loaded map it opens a new session instead of extending the old one.
-  if (mode == "mapping" && CURMODE == "localization") {
+  if (CURENGINE !== "slam_toolbox" && mode == "mapping" && CURMODE == "localization") {
     let what = CURMAP ? 'map "' + CURMAP + '"' : "the loaded map";
     if (
       !(await askConfirm(
@@ -751,7 +1225,7 @@ async function doSwitch(mode) {
   }
   let r = await runExclusive(
     "Switching to " + mode + "…",
-    "Asking RTAB-Map to change mode. The map itself is not touched.",
+    CURENGINE === "slam_toolbox" ? "Preserving the graph and verifying the transition." : "Asking RTAB-Map to change mode. The map itself is not touched.",
     async () =>
       await (
         await fetch("/api/switch_mode", {
@@ -761,7 +1235,7 @@ async function doSwitch(mode) {
         })
       ).json(),
   );
-  if (r && r.ok) CURMODE = mode;
+  if (r && r.ok && CURENGINE !== "slam_toolbox") CURMODE = mode;
   applyMode();
   if (r) setStatus(r.detail || "mode " + mode);
 } // poll() re-reads the real mode a second later
@@ -778,7 +1252,7 @@ async function doReset() {
     return;
   let r = await runExclusive(
     "Clearing the live map…",
-    "RTAB-Map is resetting and resumes mapping from the current pose. Everything recorded against the old frame is now stale.",
+    CURENGINE === "slam_toolbox" ? "A new graph starts at the current robot position. Saved maps and checkpoints are kept." : "RTAB-Map is resetting and resumes mapping from the current pose. Everything recorded against the old frame is now stale.",
     async () =>
       await (
         await fetch("/api/reset", {
@@ -952,8 +1426,8 @@ function applyMode() {
   }
   let w = document.getElementById("modewarn");
   if (!w) return;
-  w.classList.toggle("on", CURMODE == "localization");
-  if (CURMODE == "localization") {
+  w.classList.toggle("on", CURENGINE !== "slam_toolbox" && CURMODE == "localization");
+  if (CURENGINE !== "slam_toolbox" && CURMODE == "localization") {
     document.getElementById("modewarntext").textContent =
       "Localized on " +
       (CURMAP ? '"' + CURMAP + '"' : "a loaded map") +
@@ -978,4 +1452,14 @@ function explainModeRisk() {
       "never touched. To build a genuinely new map, restart the service with map_mode: mapping.",
     { info: true, yes: "Got it" },
   );
+}
+
+// Legacy deep links now open the same main-canvas workflow without loading a map into ROS.
+const localDeepLink = new URLSearchParams(location.search).get("local_rebuild");
+if (localDeepLink) openLocalRebuild(localDeepLink);
+
+// Keep canvas dimensions honest when panel/status text wraps or tools collapse.
+if (typeof ResizeObserver !== 'undefined') {
+  const localLayoutObserver=new ResizeObserver(()=>{if(LOCAL_REBUILD.active)layoutLocalRebuild();});
+  for(const id of ['chrome','dock'])localLayoutObserver.observe(document.getElementById(id));
 }

@@ -389,7 +389,7 @@ input:focus {
 
 .mapitem {
   display: grid;
-  grid-template-columns: 46px minmax(0, 1fr) auto;
+  grid-template-columns: 46px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   padding: 6px;
@@ -410,9 +410,8 @@ input:focus {
 }
 .mapitem .mi b {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .mapitem .mi div {
   color: var(--ink-dim);
@@ -422,7 +421,9 @@ input:focus {
   white-space: nowrap;
 }
 .mapitem .acts {
+  grid-column: 1 / -1;
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -716,3 +717,71 @@ input:focus {
 @media (prefers-reduced-motion: reduce) { .loc-spinner { animation: none; } }
 .candidate-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; background: #12151c; border: 1px solid var(--line-soft); border-radius: var(--r); font-size: 12px; }
 .candidate-item span { min-width: 0; overflow-wrap: anywhere; }
+
+
+/* Persistent protection notice: independent of the transient status chip. */
+#mapping-alert {
+  max-width: min(76ch, calc(100vw - 24px));
+  padding: 10px 14px;
+  border: 1px solid #ad7b36;
+  border-left-width: 5px;
+  border-radius: 7px;
+  background: #332718;
+  color: #ffe1a6;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+#mapping-alert[hidden] { display: none; }
+#mapping-alert[data-level="error"] { background: #391e25; border-color: #e26d76; color: #ffd5d9; }
+#mapping-alert[data-level="info"] { background: #1c2e40; border-color: #609ed1; color: #d1e9ff; }
+#mapping-alert-title { display: block; font-size: 14px; }
+#mapping-alert-detail, #mapping-alert-action { font-size: 12px; }
+#mapping-alert-action { margin-top: 4px; }
+
+#checkpoint-restore {
+  max-width: min(76ch, calc(100vw - 24px));
+  padding: 12px 14px;
+  color: #dceeff;
+  background: #1c2e40;
+  border: 1px solid #609ed1;
+  border-left-width: 5px;
+  border-radius: 7px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+#checkpoint-restore[hidden] { display: none; }
+#checkpoint-restore label { display: block; margin: 8px 0; }
+#restore-confirm:disabled { opacity: .5; cursor: not-allowed; }
+
+/* Main-canvas local rebuild uses the existing dock, typography and controls. */
+#local-banner { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--amber); border-radius: var(--r); background: var(--panel); color: var(--amber); max-width: 850px; }
+#localpanel > input, #localpanel > select { width: 100%; margin: 6px 0 10px; }
+#localpanel > button { margin: 5px 0; }
+#local-status { color: var(--amber); overflow-wrap: anywhere; }
+#localpanel input[type=checkbox] { vertical-align: middle; }
+
+#localpanel > input, #localpanel > select { flex: 0 0 auto; height: 32px; }
+#localpanel > * { flex-shrink: 0; }
+#localpanel .row { flex-wrap: nowrap; margin: 0; }
+#localpanel .row > .btn { width: auto; padding: 4px 6px; }
+#docktabs .tab { padding-left: 7px; padding-right: 7px; white-space: nowrap; }
+#docktabs { overflow-x: auto; }
+
+/* Selection has its own unobstructed viewport; controls never cover map pixels. */
+body.local-rebuild #chrome > :not(.bar):not(#local-banner) { display: none !important; }
+body.local-rebuild #chrome > .bar .btn:not([onclick="fitView()"]) { display: none; }
+body.local-rebuild #chrome > .bar .sep { display: none; }
+body.local-rebuild #chrome { max-width: calc(100vw - 20px); }
+body.local-rebuild #local-banner { margin-top: 0; padding: 5px 8px; max-width: 100%; }
+body.local-rebuild #dock { top: var(--local-map-top, 110px); }
+body.local-rebuild #docktabs .tab:not(#tab-localpanel) { display: none; }
+body.local-rebuild #mapcv {
+  top: var(--local-map-top, 110px); right: var(--local-map-right, 0px);
+  bottom: var(--local-map-bottom, 0px); left: 0;
+  width: calc(100% - var(--local-map-right, 0px));
+  height: calc(100% - var(--local-map-top, 110px) - var(--local-map-bottom, 0px));
+}
+body.local-rebuild #maphint { display: none; }
+@media (max-width: 860px) {
+  body.local-rebuild #dock { top: auto; height: min(42vh, 320px); max-height: 42vh; }
+}

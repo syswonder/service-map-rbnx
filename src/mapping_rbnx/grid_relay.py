@@ -42,6 +42,7 @@ class Relay:
         self.node, self.state, self.on_grid = node, state, on_grid
         self.cls, self.selection = OccupancyGrid, Selection(root)
         self.source, self.epoch, self.error = None, None, None
+        self._published_saved_key = None
         self.status = {}
         self.pub = node.create_publisher(OccupancyGrid, TOPIC, qos)
         self.sub = node.create_subscription(OccupancyGrid, source, self.receive, qos)
@@ -58,11 +59,17 @@ class Relay:
             state = self.state()
             selected = self.selection.get(state)
             if selected is None:
+                self._published_saved_key = None
                 epoch = (state.get('map_id'), state.get('generation'), state.get('mode'))
                 if self.source is None or epoch != self.epoch:
                     return
                 msg = self.source
             else:
+                # Saved grids are transient-local. Rebuilding and publishing
+                # identical full maps on every timer tick needlessly loads the
+                # ROS executor and downstream static costmap consumers.
+                if self.error is None and self._published_saved_key == self.selection.key:
+                    return
                 store, cells, revision = selected
                 msg = self.cls()
                 msg.header.frame_id = os.environ.get('MAPPING_MAP_FRAME', 'map')
@@ -77,6 +84,8 @@ class Relay:
                                revision=selected[2] if selected else 'live', error='')
             self.pub.publish(msg)
             self.on_grid(msg)
+            if selected is not None:
+                self._published_saved_key = self.selection.key
             self.error = None
         except Exception as exc:
             # Do not substitute an older edited map for an unreadable new one.

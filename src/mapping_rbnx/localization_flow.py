@@ -9,8 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import copy
+import logging
 import threading
 import time
+
+
+log = logging.getLogger(__name__)
 
 
 class Cancelled(Exception):
@@ -37,6 +41,7 @@ class LocalizationFlow:
         self._lock = threading.RLock()
         self._execution = threading.Lock()
         self._run = None
+        self._last_failure = None
         self._state = {"run_id": 0, "state": "idle", "phase": "idle",
                        "map_id": "", "generation": 0, "candidates": [],
                        "detail": "", "filter_state": "off", "started_at": 0.0,
@@ -44,7 +49,7 @@ class LocalizationFlow:
 
     def snapshot(self):
         with self._lock:
-            return copy.deepcopy(self._state)
+            return {**copy.deepcopy(self._state), "last_failure": copy.deepcopy(self._last_failure)}
 
     def cancel(self):
         """Drain a localization run before an explicit mapping/reset action."""
@@ -111,6 +116,7 @@ class LocalizationFlow:
         # An obsolete CPU search may finish, but cannot publish results or
         # start an engine. No two runs manipulate the ROS processes together.
         with self._execution:
+            stage = "prepare"
             try:
                 run.check()
                 backend.prepare(run)
@@ -119,6 +125,7 @@ class LocalizationFlow:
                 detail = "Using the supplied initial pose"
                 if pose is None:
                     self._update(run, "searching", detail="Matching the scan against the saved map")
+                    stage = "matching"
                     match, detail = backend.match(run)
                     run.check()
                     pose = self._selected(run)
@@ -135,6 +142,7 @@ class LocalizationFlow:
                                              detail="Choose a pose or move the robot manually to help the particle filter converge",
                                              filter_state="starting")
                         if pose is None:
+                            stage = "filtering"
                             pose, detail = backend.filter(run)
                         run.check()
                         pose = self._selected(run) or pose
@@ -152,11 +160,13 @@ class LocalizationFlow:
                     pose = self._selected(run) or pose
                     self._update(run, "verifying", detail="Verifying the initial pose against the live laser", filter_state="off")
                 backend.stop_filter()
+                stage = "verifying"
                 ok, verified = backend.verify(run, pose)
                 run.check()
                 if not ok:
                     raise RuntimeError(verified)
                 self._update(run, "starting", detail="Starting the map engine at the verified pose")
+                stage = "handover"
                 ok, handover = backend.handover(run, pose)
                 run.check()
                 if not ok:
@@ -166,7 +176,13 @@ class LocalizationFlow:
                 pass
             except Exception as exc:
                 try:
-                    self._update(run, "failed", detail=str(exc), filter_state="off")
+                    with self._lock:
+                        self._update(run, "failed", detail=str(exc), filter_state="off")
+                        self._last_failure = {"run_id": run.run_id, "map_id": run.map_id,
+                                              "generation": run.generation, "stage": stage,
+                                              "detail": str(exc), "failed_at": time.time()}
+                    log.exception("localization failed: map_id=%s generation=%s run_id=%s stage=%s: %s",
+                                  run.map_id, run.generation, run.run_id, stage, exc)
                 except Cancelled:
                     pass
             finally:

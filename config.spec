@@ -134,8 +134,9 @@ properties:
     enum: [mapping, localization]
     description: >-
       Startup mode; switch_mode and load_map can change it while the service runs.
-      mapping always starts a fresh mutable session (a new runtime database for
-      rtabmap). localization loads the saved map selected by map_id: rtabmap copies
+      mapping starts a fresh mutable session (a new runtime database for
+      rtabmap); slam_toolbox can continue mapping_base_map_id after verified
+      localization. localization loads the saved map selected by map_id: rtabmap copies
       its rtabmap.db into a runtime database and localizes against that copy, so
       the saved artifact is not modified; slam_toolbox starts idle and runs the
       load_map handover in the background. localization requires algo rtabmap or
@@ -198,7 +199,27 @@ properties:
       the upstream config/rtabmap_params.template.yaml into the deploy repository
       as a starting point; the upstream template is never loaded at runtime.
       Values from this file override the launch defaults and are in turn
-      overridden by rtabmap_params.
+      overridden by payload_profile and rtabmap_params.
+
+  payload_profile:
+    type: string
+    x-group: RTAB-Map
+    default: full
+    enum: [full, lean]
+    description: >-
+      Only for the rtabmap backend. Payload retention policy for RTAB-Map
+      nodes. full is the default and applies no overlay: retention comes from
+      params_file and rtabmap_params, and a saved map can be extended
+      incrementally. lean sets Mem/ImageKept, Mem/BinDataKept and
+      Mem/RawDescriptorsKept off and caps Kp/MaxFeatures at 300 to minimize
+      database size, memory per node and processing time. With
+      Mem/BinDataKept=false RTAB-Map still writes laser scans and user data to
+      the database (so reloading can rebuild the occupancy grid), but skips
+      RGB/depth images and raw feature descriptors. Individual keys can still
+      be restored through rtabmap_params, which is applied last: set
+      Mem/BinDataKept=true there when a lean map needs the image/depth
+      payloads, e.g. to continue it incrementally. The overlay is applied
+      after params_file and before rtabmap_params.
 
   rtabmap_params:
     type: object
@@ -277,6 +298,60 @@ properties:
     description: >-
       Frame owned by the chassis navigation odometry; used only when
       navigation_odom_bridge is true, and then must differ from odom_frame.
+
+  mapping_base_map_id:
+    type: string
+    x-group: slam_toolbox
+    default: ""
+    description: >-
+      Optional saved map to continue when map_mode is mapping. slam_toolbox only.
+      Initial localization is verified before mapping starts. Empty starts a new graph.
+
+  checkpoint_auto_save:
+    type: boolean
+    x-group: slam_toolbox
+    default: true
+    description: >-
+      Create checkpoints on resume, area growth and periodic saves. For large maps,
+      we recommend setting this to false and saving manually while stationary
+      to reduce delays in scan matching and pose updates during serialization.
+
+  checkpoint_area_m2:
+    type: number
+    x-group: slam_toolbox
+    default: 30
+    exclusiveMinimum: 0
+    description: Newly known area in square metres between automatic graph checkpoints.
+
+  checkpoint_min_interval_s:
+    type: number
+    x-group: slam_toolbox
+    default: 25
+    minimum: 1
+    description: Minimum wall-clock seconds between automatic checkpoints.
+
+  checkpoint_max_interval_s:
+    type: number
+    x-group: slam_toolbox
+    default: 60
+    minimum: 1
+    description: Also checkpoint after this interval when revisiting already known space.
+
+  checkpoint_keep:
+    type: integer
+    x-group: slam_toolbox
+    default: 15
+    minimum: 1
+    description: Number of rolling checkpoints kept per mapping session.
+
+  scan_height_guard_enabled:
+    type: boolean
+    x-group: slam_toolbox
+    default: false
+    description: >-
+      Reject mapping scans whose odom-frame height differs from the first
+      accepted scan by more than 4 cm. Disable for deployments that permit
+      body-height changes. Tilt, invalid-transform and motion guards remain active.
 
   slam_toolbox_params:
     type: object

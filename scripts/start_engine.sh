@@ -18,6 +18,10 @@
 # /tmp/<algo>_resolved.yaml with discovered topic names.
 set -eo pipefail
 
+# Package scripts dir: /mapping/scripts in the container, <pkg>/scripts in
+# native mode. Both paths contain the build-time autotrim library.
+ENGINE_DIR="$(cd "$(dirname "$0")" && pwd)"
+
 ALGO="${MAPPING_ALGO:-rtabmap}"
 RESOLVED="/tmp/${ALGO}_resolved.yaml"
 ENGINE_PID_FILE="${MAPPING_ENGINE_PID_FILE:-/tmp/mapping_engine_pid}"
@@ -55,6 +59,10 @@ clear_engine_pid_file() {
         rm -f "$ENGINE_PID_FILE"
     fi
 }
+
+# Where the engine publishes the map cloud: the topic Atlas registered.
+MAP_CLOUD_TOPIC=$(read_y map_cloud_topic)
+MAP_CLOUD_TOPIC="${MAP_CLOUD_TOPIC:-/robonix/map/cloud}"
 
 case "$ALGO" in
     rtabmap)
@@ -128,6 +136,19 @@ case "$ALGO" in
         OVERRIDES_ARG=()
         [ -n "$RTABMAP_OVERRIDES_FILE" ] && OVERRIDES_ARG=(rtabmap_overrides_file:="$RTABMAP_OVERRIDES_FILE")
         echo "[start_engine] rtabmap scan2d=$SCAN_TOPIC scan3d=$SCAN_CLOUD_TOPIC odom=$ODOM_TOPIC rgb=$RGB_TOPIC depth=$DEPTH_TOPIC imu=$IMU_TOPIC deskew=$DESKEW_LIDAR base=$BASE_FRAME odomf=$ODOM_FRAME use_sim_time=$USE_SIM_TIME viz=$ENABLE_VIZ"
+        # Bounded Working Memory moves old signatures to SQLite, but glibc
+        # keeps the freed pages in its arenas, so RSS/PSS still climbs with
+        # node count. Preload a tiny library that calls malloc_trim(0) inside
+        # the rtabmap process; its constructor only arms when comm==rtabmap,
+        # so ros2 launch/python children are unaffected. scripts/build.sh
+        # compiles it for the target during the package build.
+        AUTOTRIM_LIB="${MAPPING_AUTOTRIM_LIB:-$ENGINE_DIR/libmapping_autotrim.so}"
+        if [ "${MAPPING_AUTOTRIM:-true}" = "true" ] && [ -f "$AUTOTRIM_LIB" ]; then
+            export LD_PRELOAD="$AUTOTRIM_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
+            export AUTOTRIM_ONLY=rtabmap
+            export AUTOTRIM_INTERVAL_S="${MAPPING_AUTOTRIM_INTERVAL_S:-30}"
+            echo "[start_engine] autotrim: $AUTOTRIM_LIB every ${AUTOTRIM_INTERVAL_S}s"
+        fi
         # Run launch in the background so a sidecar can scrape
         # rtabmap_slam's actual --params-file path (the temp file ros2
         # launch generated, e.g. /tmp/launch_params_xxxxxx) plus its
@@ -141,6 +162,7 @@ case "$ALGO" in
             rgb_topic:="$RGB_TOPIC" \
             depth_topic:="$DEPTH_TOPIC" \
             imu_topic:="$IMU_TOPIC" \
+            map_cloud_topic:="$MAP_CLOUD_TOPIC" \
             deskew_lidar:="$DESKEW_LIDAR" \
             base_frame:="$BASE_FRAME" \
             odom_frame:="$ODOM_FRAME" \
@@ -216,6 +238,9 @@ PYEOF
         ST_HEADING=$(read_y slam_toolbox_min_heading_rad)
         ST_BUFFER=$(read_y slam_toolbox_scan_buffer)
         ST_LOOP=$(read_y slam_toolbox_loop_search_m)
+        HEIGHT_GUARD=$(read_y scan_height_guard_enabled)
+        HEIGHT_GUARD="${HEIGHT_GUARD:-false}"
+        case "$HEIGHT_GUARD" in true|false) ;; *) echo "[start_engine] ERR: invalid scan_height_guard_enabled" >&2; exit 2 ;; esac
         ST_ARGS=""
         [ -n "$ST_TRAVEL" ] && [ "$ST_TRAVEL" != "<none>" ] && ST_ARGS="$ST_ARGS minimum_travel_distance:=$ST_TRAVEL"
         [ -n "$ST_HEADING" ] && [ "$ST_HEADING" != "<none>" ] && ST_ARGS="$ST_ARGS minimum_travel_heading:=$ST_HEADING"
@@ -277,16 +302,22 @@ PYEOF
                 # shellcheck disable=SC2046  # the args file is one arg per line
                 # The deployment's scan-matching overrides apply to both nodes.
                 setsid ros2 launch "${MAPPING_LAUNCH_DIR:-/mapping/launch}/slam_toolbox_localization.launch.py" \
-                    $(cat "$ENGINE_ARGS") $ST_ARGS &
+                    $(cat "$ENGINE_ARGS") map_cloud_topic:="$MAP_CLOUD_TOPIC" $ST_ARGS &
             else
                 echo "[start_engine] slam_toolbox -> mapping node"
+                RESUME_ARGS=()
+                if [ "$REQ" = "mapping" ] && [ -s "$ENGINE_ARGS" ]; then
+                    mapfile -t RESUME_ARGS < "$ENGINE_ARGS"
+                fi
                 setsid ros2 launch "${MAPPING_LAUNCH_DIR:-/mapping/launch}/slam_toolbox_2d.launch.py" \
                     scan_topic:="$SCAN_TOPIC" \
+                    map_cloud_topic:="$MAP_CLOUD_TOPIC" \
+                    scan_height_guard_enabled:="$HEIGHT_GUARD" \
                     base_frame:="${BASE_FRAME:-base_link}" \
                     odom_frame:="${ODOM_FRAME:-odom}" \
-                    map_mode:="${MAP_MODE:-mapping}" \
+                    map_mode:="mapping" \
                     use_sim_time:="${USE_SIM_TIME:-false}" \
-                    $ST_ARGS &
+                    $ST_ARGS "${RESUME_ARGS[@]}" &
             fi
             LAUNCH_PID=$!
             echo "$LAUNCH_PID" > "$ENGINE_PID_FILE"

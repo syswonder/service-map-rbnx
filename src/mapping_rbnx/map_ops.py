@@ -25,8 +25,12 @@ import os
 import shutil
 import glob
 import sqlite3
+import struct
+import zlib
 import threading
 import time
+import functools
+from pathlib import Path
 
 import logging
 
@@ -59,7 +63,7 @@ def _sqlite_quick_check(db_path: str) -> tuple[bool, str]:
     """Return whether db_path is a readable SQLite database.
 
     RTAB-Map stores maps in SQLite. Loading a partially-copied live DB can
-    crash rtabmap, so validate before exposing or loading a saved map.
+    crash rtabmap, so validate before loading a saved map.
     """
     if not os.path.isfile(db_path):
         return False, "missing rtabmap.db"
@@ -72,6 +76,25 @@ def _sqlite_quick_check(db_path: str) -> tuple[bool, str]:
         finally:
             con.close()
     except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+
+def _sqlite_listing_check(db_path: str) -> tuple[bool, str]:
+    """Read the catalog for listing; loading still checks all database pages.
+
+    quick_check scans even large image/scan payloads. Opening the library must
+    not repeat that work for every saved RTAB-Map map, including other engines.
+    Catalog readability is only a preliminary check, not an integrity verdict.
+    """
+    try:
+        con = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro",
+                              uri=True, timeout=0.1)
+        try:
+            con.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            return True, "database catalog readable; full validation on load"
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError) as e:
         return False, str(e)
 
 
@@ -126,6 +149,9 @@ def _get_node():
     global _node
     with _node_lock:
         if _node is not None:
+            spin = getattr(_node, "_robonix_spin", None)
+            if spin is not None and not spin.is_alive():
+                raise RuntimeError("mapping ROS executor stopped; restart the mapping service before continuing")
             return _node
         try:
             import rclpy
@@ -168,8 +194,515 @@ def _call_service(node, srv_type, name: str, request, timeout_s: float = 5.0):
 # One owner for startup, operator selection and Relocalize.
 _LOCALIZATION = LocalizationFlow()
 
+# Only slam_toolbox enters these locks. Commands serialize cancellation before
+# taking the engine lock, so cancelling a handover cannot deadlock its worker.
+_SLAM_COMMAND = threading.RLock()
+_SLAM_OPERATION = threading.RLock()
+_SLAM_SESSION = None
+_SLAM_SUBSCRIPTION = None
+_SLAM_REENTRY = None
+_LOCAL_REBUILD_PREPARATIONS = {}
+
+
+# RTAB-Map's load, save, mode switch and reset are each several service calls; two at once interleave.
+_RTABMAP_COMMAND = threading.RLock()
+
+
+def _rtabmap_command(function):
+    @functools.wraps(function)
+    def call(*args, **kwargs):
+        if active_algo() != "rtabmap":
+            return function(*args, **kwargs)
+        with _RTABMAP_COMMAND:
+            return function(*args, **kwargs)
+    return call
+
+
+def _slam_command(function):
+    @functools.wraps(function)
+    def call(*args, **kwargs):
+        if active_algo() != "slam_toolbox":
+            return function(*args, **kwargs)
+        with _SLAM_COMMAND:
+            return function(*args, **kwargs)
+    return call
+
+
+def _slam_session():
+    global _SLAM_SESSION, _SLAM_SUBSCRIPTION
+    if active_algo() != "slam_toolbox":
+        raise ValueError("mapping checkpoints are supported only by slam_toolbox")
+    with _SLAM_OPERATION:
+        if _SLAM_SESSION is None:
+            from .slam_checkpoints import MappingSession
+            def capture(directory):
+                node, ops = _get_node(), _engine()
+                if node is None or ops is None:
+                    raise RuntimeError("mapping engine unavailable")
+                if lifecycle.current().get("mode") != "mapping":
+                    raise RuntimeError("mapping is not active")
+                metadata = {"frames": {"base": ops._base_frame, "odom": ops._odom_frame, "map": ops._map_frame},
+                            "scan_topic": ops._scan_topic, "use_sim_time": ops._use_sim_time}
+                from .slam_checkpoints import atomic_json
+                metadata["sensor"] = _SLAM_SESSION.guard.sensor_metadata()
+                atomic_json(Path(directory)/"sensor.json",metadata["sensor"])
+                # Store the ACTUAL engine parameters, not just launch defaults.
+                from rcl_interfaces.srv import GetParameters
+                from rclpy.parameter import parameter_value_to_python
+                names = ["resolution", "max_laser_range", "minimum_travel_distance", "minimum_travel_heading",
+                         "scan_buffer_size", "loop_search_maximum_distance", "do_loop_closing",
+                         "loop_match_minimum_response_fine", "loop_match_minimum_response_coarse",
+                         "ceres_loss_function", "mode"]
+                ok, response = engines._call_service(node, GetParameters, ops._srv("get_parameters"),
+                    GetParameters.Request(names=names), 5.)
+                if not ok:
+                    raise RuntimeError(str(response))
+                metadata["engine_parameters"] = dict(zip(names, [parameter_value_to_python(p) for p in response.values]))
+                started = time.monotonic()
+                metadata["serialize_started_at"] = time.time()
+                ok, detail = ops.snapshot(node, str(directory), 60.)
+                if not ok:
+                    raise RuntimeError(detail)
+                metadata["serialize_ms"] = (time.monotonic()-started)*1000
+                metadata["serialize_completed_at"] = time.time()
+                import importlib.metadata
+                metadata["slam_toolbox_version"] = importlib.metadata.version("slam-toolbox")
+                return metadata
+            _SLAM_SESSION = MappingSession(
+                os.environ.get("MAPPING_CHECKPOINT_DIR", str(Path(MAPS_DIR).parent/"slam-checkpoints")),
+                capture, _SLAM_OPERATION,
+                auto_save=os.environ.get("MAPPING_CHECKPOINT_AUTO_SAVE", "true").lower() == "true",
+                area_m2=float(os.environ.get("MAPPING_CHECKPOINT_AREA_M2", "30")),
+                min_interval_s=float(os.environ.get("MAPPING_CHECKPOINT_MIN_INTERVAL_S", "25")),
+                keep=int(os.environ.get("MAPPING_CHECKPOINT_KEEP", "15")),
+                max_interval_s=float(os.environ.get("MAPPING_CHECKPOINT_MAX_INTERVAL_S", "60")))
+        if _SLAM_SUBSCRIPTION is None and _get_node() is not None:
+            from nav_msgs.msg import OccupancyGrid
+            from rclpy.qos import QoSProfile, DurabilityPolicy
+            _SLAM_SUBSCRIPTION = _get_node().create_subscription(OccupancyGrid, "/slam_toolbox/map",
+                _SLAM_SESSION.observe, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            from .slam_guard import RuntimeGuard
+            _SLAM_SESSION.guard = RuntimeGuard(_get_node(), _SLAM_SESSION, _engine())
+            def withdraw(detail):
+                log.error("mapping withdrawn for review: %s", detail)
+                _engine().stop_engine()
+                lifecycle.set_state("", "localization", bump=True)
+            _SLAM_SESSION.on_suspect = withdraw
+        return _SLAM_SESSION
+
+
+def checkpoint_restore_status_impl():
+    target = _SLAM_REENTRY
+    if not target or not target.get("parent"):
+        return {"state": "none", "preview": False}
+    waiting = bool(target.get("awaiting_confirmation"))
+    preview = waiting or (target.get("mode") == "mapping" and lifecycle.current().get("mode") != "mapping")
+    parent = target["parent"]
+    return {"state": "waiting_for_position" if waiting else "localizing" if preview else "complete",
+            "preview": preview, "token": target.get("restore_token", "") if waiting else "",
+            "confirmed_at": target.get("confirmed_at", 0.),
+            "session_id": parent["session_id"], "checkpoint_id": parent["checkpoint_id"],
+            "graph": {k: target["graph"][k] for k in ("nodes", "edges", "components")}}
+
+
+def checkpoint_restore_waiting():
+    return bool(_SLAM_REENTRY and _SLAM_REENTRY.get("awaiting_confirmation"))
+
+
+def checkpoint_restore_preview_grid():
+    target = _SLAM_REENTRY
+    # All saved-graph initializations must display their pinned working grid.
+    # The ROS map cache may still belong to the previous engine until handover.
+    return (target.get("baseline") if target and target.get("mode") == "mapping"
+            and lifecycle.current().get("mode") != "mapping" else None)
+
+
+def mapping_status_impl():
+    if active_algo() != "slam_toolbox":
+        return {"supported": False}
+    return {"supported": True, **_slam_session().status()}
+
+
+def checkpoint_impl():
+    if active_algo() != "slam_toolbox":
+        return {"ok": False, "detail": "checkpoints require slam_toolbox"}
+    return _slam_session().request()
+
+
+@_slam_command
+def list_checkpoints_impl(scope="current"):
+    if active_algo() != "slam_toolbox":
+        return {"ok": False, "detail": "checkpoints require slam_toolbox", "checkpoints": []}
+    if scope not in {"current", "parent", "all"}:
+        return {"ok": False, "detail": "invalid checkpoint scope", "checkpoints": []}
+    session = _slam_session()
+    status, live = session.status(), lifecycle.current()
+    restore = checkpoint_restore_status_impl()
+    # A suspended session may belong to a previously loaded map. Never use it
+    # as the current session merely because its base-map name matches.
+    active = (live.get("mode") == "mapping" and
+              status.get("state") in {"mapping", "saving", "suspect"})
+    current = status.get("session_id", "") if active else ""
+    parent = (session._metadata.get("restored_from") or {}) if active else {}
+    if restore.get("preview"):
+        current = restore.get("session_id", "")
+        parent = {}
+    parent_id = parent.get("session_id", "")
+    selected = current if scope == "current" else parent_id
+    items = session.store.list() if scope == "all" else session.store.list(selected) if selected else []
+    context = {"generation": live.get("generation"), "map_id": live.get("map_id", ""),
+               "session_id": current, "parent_session_id": parent_id,
+               "preview": bool(restore.get("preview"))}
+    return {"ok": True, "scope": scope, "context": context, "checkpoints": items,
+            "detail": "No checkpoints in this scope. Use All history to browse other sessions." if not items else ""}
+
+
+def _local_update_provenance(directory):
+    """Carry local-update history through private working copies and checkpoints."""
+    directory = Path(directory)
+    for name in ("local-update.json", "local-update-history.json", "manifest.json"):
+        path = directory/name
+        if not path.is_file():
+            continue
+        value = json.loads(path.read_text())
+        if name == "local-update.json":
+            return value
+        if name == "local-update-history.json":
+            return value.get("preparation")
+        return value.get("metadata", {}).get("local_update")
+    return None
+
+
+def _prune_local_rebuild_preparations(keep):
+    active = _SLAM_REENTRY.get("source") if _SLAM_REENTRY else None
+    for token, record in list(_LOCAL_REBUILD_PREPARATIONS.items()):
+        if token != keep and record["source"] != active:
+            shutil.rmtree(record["workspace"], ignore_errors=True)
+            del _LOCAL_REBUILD_PREPARATIONS[token]
+
+
+@_slam_command
+def prepare_local_rebuild_impl(base_map_id, bounds=None, *, polygon=None):
+    """Prepare a private runtime copy, never add an intermediate map to Maps."""
+    if active_algo() != "slam_toolbox":
+        return {"ok": False, "detail": "local rebuilding requires slam_toolbox"}
+    import tempfile
+    import uuid
+    from .slam_regions import prepare
+    workspace = ""
+    try:
+        os.makedirs(RUNTIME_DB_DIR, exist_ok=True)
+        workspace = tempfile.mkdtemp(prefix="local-rebuild-", dir=RUNTIME_DB_DIR)
+        out = prepare(MAPS_DIR, base_map_id, "working", bounds, polygon=polygon,
+                      _destination_root=workspace)
+        token = uuid.uuid4().hex
+        _LOCAL_REBUILD_PREPARATIONS[token] = {
+            "workspace": workspace, "source": out["artifact_path"],
+            "generation": lifecycle.current()["generation"], "started": False}
+        _prune_local_rebuild_preparations(token)
+        return {"ok": True, "preparation_id": token, "temporary": True,
+                "base_map_id": base_map_id, "local_update": out["local_update"],
+                "detail": "Temporary rebuild prepared. Confirm robot placement, localize, rescan, then Save the final map."}
+    except Exception as exc:
+        if workspace:
+            shutil.rmtree(workspace, ignore_errors=True)
+        return {"ok": False, "detail": str(exc)}
+
+
+def local_rebuild_preview_directory(preparation_id):
+    """Read a still-valid private preparation; never select or publish a map."""
+    if active_algo() != "slam_toolbox" or not isinstance(preparation_id, str):
+        raise ValueError("Local rebuild preview unavailable")
+    record = _LOCAL_REBUILD_PREPARATIONS.get(preparation_id)
+    if (not record or record["started"]
+            or record["generation"] != lifecycle.current()["generation"]):
+        raise ValueError("Rebuild preparation expired or started; prepare the region again")
+    return Path(record["source"])
+
+
+@_slam_command
+def start_local_rebuild_impl(preparation_id, position_confirmed=False):
+    if active_algo() != "slam_toolbox":
+        return {"ok": False, "detail": "local rebuilding requires slam_toolbox"}
+    if not isinstance(preparation_id, str):
+        return {"ok": False, "detail": "invalid rebuild preparation"}
+    record = _LOCAL_REBUILD_PREPARATIONS.get(preparation_id)
+    if record is None or record["started"]:
+        return {"ok": False, "detail": "Rebuild preparation expired or already started. Prepare the region again."}
+    if position_confirmed is not True or record["generation"] != lifecycle.current()["generation"]:
+        return {"ok": False, "detail": "Confirm robot placement in retained known free space. Reopen the selection if the map changed."}
+    out = start_mapping_impl("", _source=record["source"])
+    if out.get("ok"):
+        record["started"] = True
+    elif _SLAM_REENTRY and _SLAM_REENTRY.get("source") == record["source"]:
+        record["generation"] = lifecycle.current()["generation"]
+    return out
+
+
+def localization_map_directory():
+    """A read-only runtime snapshot can differ from its immutable named base."""
+    if active_algo()=="slam_toolbox" and _SLAM_REENTRY:
+        return _SLAM_REENTRY["source"]
+    map_id=lifecycle.current().get("map_id", "")
+    return os.path.join(MAPS_DIR,map_id) if map_id else ""
+
+
+def _saved_grid(map_dir):
+    from types import SimpleNamespace as NS
+    import numpy as np
+    import yaml
+    from PIL import Image
+    directory = Path(map_dir)
+    cfg = yaml.safe_load((directory/"occupancy.yaml").read_text())
+    with Image.open(directory/cfg["image"]) as img:
+        pixels = np.asarray(img.convert("L"))
+    probability = pixels/255. if cfg.get("negate", 0) else (255.-pixels)/255.
+    values = np.flipud(np.where(probability>cfg["occupied_thresh"], 100,
+                               np.where(probability<cfg["free_thresh"], 0, -1))).astype(np.int8)
+    x,y,yaw = cfg["origin"]
+    return NS(header=NS(frame_id=_engine()._map_frame if active_algo()=="slam_toolbox" else os.environ.get("MAPPING_MAP_FRAME", "map")),
+              data=values.ravel(), info=NS(width=values.shape[1], height=values.shape[0],
+              resolution=cfg["resolution"], origin=NS(position=NS(x=x,y=y),
+              orientation=NS(x=0.,y=0.,z=math.sin(yaw/2),w=math.cos(yaw/2)))))
+
+
+@_slam_command
+def start_mapping_impl(base_map_id="", has_initial_pose=False, x=0., y=0., theta=0., *, _source=None, _parent=None, _defer_localization=False):
+    """Fresh and resumed mapping share the same executable and session owner."""
+    global _SLAM_REENTRY
+    if active_algo() != "slam_toolbox":
+        return {"ok": False, "detail": "unified mapping requires slam_toolbox"}
+    prepared_restore = previous_target = None
+    try:
+        session = _slam_session()
+        from .slam_checkpoints import graph_tool, inspect_graph
+        if not os.access(graph_tool(), os.X_OK):
+            return {"ok": False, "detail": "build the graph verifier with scripts/build_slam_graph_tool.sh first"}
+        source = str(_source) if _source else ""
+        if base_map_id:
+            if base_map_id in {".", ".."} or _sanitize_map_id(base_map_id) != base_map_id:
+                return {"ok": False, "detail": "invalid base map id"}
+            source = source or os.path.join(MAPS_DIR, base_map_id)
+        if has_initial_pose and not all(math.isfinite(float(v)) for v in (x,y,theta)):
+            return {"ok": False, "detail": "initial pose must be finite"}
+        # Validate BEFORE stopping a usable live mapping/localization session.
+        if source:
+            saved_engine = map_engine(source)
+            if saved_engine and saved_engine != "slam_toolbox":
+                return {"ok": False, "detail": "base map belongs to another engine"}
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="slam-validate-") as tmp:
+                for name in engines.SlamToolboxOps.graph_files:
+                    shutil.copy2(os.path.join(source,name), os.path.join(tmp,name))
+                graph = inspect_graph(tmp)
+                reference = [json.loads(s) for s in Path(tmp,"nodes.jsonl").read_text().splitlines()]
+                graph["node_ids"] = [n["id"] for n in reference]
+                graph["reference_nodes"] = {str(n["id"]): n["pose"] for n in reference}
+            baseline = _saved_grid(source)
+        else:
+            graph, baseline = None, None
+        node, ops = _get_node(), _engine()
+        if node is None or ops is None:
+            return {"ok": False, "detail": "ROS engine unavailable"}
+        if source and _defer_localization:
+            import uuid
+            # Block automatic entry points BEFORE cancelling/stopping the old
+            # engine; otherwise the trust supervisor can race this transition.
+            previous_target = _SLAM_REENTRY
+            prepared_restore = {"source": source, "mode": "mapping", "graph": graph,
+                "baseline": baseline, "parent": _parent, "awaiting_confirmation": True,
+                "restore_token": uuid.uuid4().hex, "restore_generation": None}
+            _SLAM_REENTRY = prepared_restore
+        _LOCALIZATION.cancel()
+        session.suspend()
+        if source:
+            if _defer_localization:
+                # Stop old SLAM, but do not search or publish a guessed pose.
+                with _SLAM_OPERATION:
+                    ok, detail = ops.stop_engine()
+                    if not ok:
+                        _SLAM_REENTRY = previous_target
+                        return {"ok": False, "detail": detail}
+                    localizers.stop()
+            else:
+                _SLAM_REENTRY = {"source": source, "mode": "mapping", "graph": graph,
+                                 "baseline": baseline, "parent": _parent}
+            lifecycle.set_state(base_map_id, "localization", bump=True)
+            if _defer_localization:
+                _SLAM_REENTRY["restore_generation"] = lifecycle.current()["generation"]
+                return {"ok": True, "detail": "Checkpoint restored; waiting for robot placement confirmation. Localization and mapping have not started.",
+                        "checkpoint_restore": checkpoint_restore_status_impl(), "relocalizing": False}
+            backend = _LocalizationBackend(node, ops, source, base_map_id, target_mode="mapping",
+                graph_info=graph, baseline_grid=baseline, restored_from=_parent)
+            seed = (float(x),float(y),float(theta)) if has_initial_pose else None
+            run_id = _LOCALIZATION.start(backend, base_map_id, lifecycle.current()["generation"], seed)
+            return {"ok": True, "detail": "verifying initial localization before continuing the saved graph",
+                    "run_id": run_id, "mode": "localization", "relocalizing": True}
+        with _SLAM_OPERATION:
+            _SLAM_REENTRY = None
+            ok, detail = ops._start_mapping_node()
+            if not ok:
+                return {"ok": False, "detail": detail}
+            lifecycle.set_state("", "mapping", bump=True)
+            session.begin(metadata={"generation": lifecycle.current()["generation"]})
+        return {"ok": True, "detail": "new mapping session started"}
+    except Exception as exc:
+        if prepared_restore is not None and _SLAM_REENTRY is prepared_restore:
+            _SLAM_REENTRY = previous_target
+        log.exception("start mapping failed")
+        return {"ok": False, "detail": str(exc)}
+
+
+@_slam_command
+def restore_checkpoint_impl(session_id, checkpoint_id):
+    if active_algo() != "slam_toolbox":
+        return {"ok": False, "detail": "checkpoints require slam_toolbox"}
+    source = None
+    try:
+        directory, manifest = _slam_session().store.validate(session_id, checkpoint_id)
+        ops = _engine()
+        frames = manifest["metadata"].get("frames", {})
+        if frames and frames != {"base": ops._base_frame, "odom": ops._odom_frame, "map": ops._map_frame}:
+            raise ValueError("checkpoint frame configuration differs from this deployment")
+        # Copy the checkpoint into a private, immutable load artifact. A new
+        # session can then prune its rolling history without removing this base.
+        import tempfile
+        source = tempfile.mkdtemp(prefix="slam-restore-", dir=RUNTIME_DB_DIR if os.path.isdir(RUNTIME_DB_DIR) else None)
+        shutil.copytree(directory, source, dirs_exist_ok=True)
+        _write_meta_fields(source, {"engine": "slam_toolbox"})
+        out = start_mapping_impl("", _source=source,
+            _parent={"session_id": session_id, "checkpoint_id": checkpoint_id}, _defer_localization=True)
+        if not out.get("ok"):
+            shutil.rmtree(source, ignore_errors=True)
+        return out
+    except Exception as exc:
+        if source and not (_SLAM_REENTRY and _SLAM_REENTRY.get("source") == source):
+            shutil.rmtree(source, ignore_errors=True)
+        return {"ok": False, "detail": str(exc)}
+
+
+@_slam_command
+def confirm_checkpoint_restore_impl(token, position_confirmed=False):
+    if active_algo() != "slam_toolbox" or not checkpoint_restore_waiting():
+        return {"ok": False, "detail": "No checkpoint restore is awaiting confirmation. Refresh the page."}
+    target = _SLAM_REENTRY
+    if (position_confirmed is not True or not token or token != target.get("restore_token")
+            or lifecycle.current().get("generation") != target.get("restore_generation")):
+        return {"ok": False, "detail": "Confirm that the robot is in known free space on the checkpoint map. Refresh if the restore state has changed."}
+    try:
+        node, ops = _get_node(), _engine()
+        if node is None or ops is None:
+            return {"ok": False, "detail": "ROS engine unavailable; still waiting for confirmation."}
+        ok, detail = _begin_relocalization(node, ops, target["source"],
+            lifecycle.current().get("map_id", ""), None, _restore_token=token)
+        return {"ok": ok, "detail": detail, "relocalizing": ok}
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)}
+
+
+def _localize_current_slam_graph():
+    """Preserve ALL current mapping work before changing to read-only mode."""
+    global _SLAM_REENTRY
+    try:
+        import tempfile
+        session = _slam_session()
+        _LOCALIZATION.cancel()
+        pose = live_pose(_get_node())
+        if pose is None:
+            return {"ok": False, "detail": "cannot capture the current mapping pose"}
+        with _SLAM_OPERATION:
+            saved = session.store.create(session.status()["session_id"], session.capture,
+                metadata={**session._metadata,"base_map_id": lifecycle.current().get("map_id", "")},
+                reason="switch_to_localization",before_commit=session.check_health)
+            session.suspend()
+            directory = session.store.path(saved["session_id"], saved["checkpoint_id"])
+            source = tempfile.mkdtemp(prefix="slam-localization-")
+            shutil.copytree(directory, source, dirs_exist_ok=True)
+            _write_meta_fields(source, {"engine": "slam_toolbox"})
+            _SLAM_REENTRY = {"source": source, "mode": "localization", "graph": saved["graph"],
+                             "baseline": _saved_grid(source), "parent": None}
+            # This graph includes NEW observations. It must not retain the
+            # old library map id: navigation's grid relay would otherwise
+            # select that old saved occupancy and hide the newly mapped area.
+            lifecycle.set_state("", "localization", bump=True)
+            started, detail = _begin_relocalization(_get_node(), _engine(), source,
+                lifecycle.current().get("map_id", ""), pose)
+        return {"ok": started, "detail": detail}
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)}
+
+
+def _save_slam_map(map_id, map_dir, note):
+    """Publish the same mutex-consistent graph used by automatic checkpoints."""
+    if checkpoint_restore_status_impl()["preview"]:
+        return {"ok": False, "detail": "Checkpoint localization is incomplete. The preview cannot be saved as a live mapping result."}
+    from .slam_checkpoints import inspect_graph,validate_reference
+    staging = ""
+    try:
+        with _SLAM_COMMAND, _SLAM_OPERATION:
+            if os.path.exists(map_dir):
+                return {"ok": False, "detail": "saved maps are immutable; choose a new map id"}
+            staging = _staging_dir(map_id)
+            if lifecycle.current().get("mode") == "mapping":
+                captured = _slam_session().capture(staging)
+                resolution = captured["engine_parameters"]["resolution"]
+            else:
+                source = (_SLAM_REENTRY["source"] if _SLAM_REENTRY else
+                          os.path.join(MAPS_DIR, lifecycle.current().get("map_id", "")))
+                for name in engines.SlamToolboxOps.graph_files:
+                    shutil.copy2(os.path.join(source, name), os.path.join(staging, name))
+                if os.path.isfile(os.path.join(source,"sensor.json")):
+                    shutil.copy2(os.path.join(source,"sensor.json"),os.path.join(staging,"sensor.json"))
+                import yaml
+                with open(os.path.join(source,"occupancy.yaml")) as stream:
+                    resolution = yaml.safe_load(stream)["resolution"]
+            session = _slam_session()
+            base_id = session.status().get("base_map_id")
+            preparation = session._metadata.get("local_update") if lifecycle.current().get("mode") == "mapping" else None
+            if not preparation:
+                source = (_SLAM_REENTRY.get("source") if _SLAM_REENTRY else None)
+                if not source and isinstance(base_id, str) and base_id:
+                    source = str(Path(MAPS_DIR)/_sanitize_map_id(base_id))
+                preparation = _local_update_provenance(source) if source else None
+            reference_metadata = session._metadata if lifecycle.current().get("mode") == "mapping" else {}
+            graph = inspect_graph(staging, resolution)
+            graph.update(validate_reference(staging, reference_metadata))
+            finalization = None
+            if preparation and preparation.get("pending_cleanup") is True:
+                from .slam_regions import finalize
+                finalization = finalize(staging, preparation, resolution)
+                graph = finalization["after"]
+                removed = set(map(str, finalization["retired_node_ids"]))
+                clean_metadata = {**reference_metadata, "reference_nodes": {
+                    i: pose for i, pose in reference_metadata.get("reference_nodes", {}).items() if str(i) not in removed}}
+                graph.update(validate_reference(staging, clean_metadata))
+                # Only the published copy is finalized. Live/checkpoint graphs
+                # keep pending topology and are independently cleaned each Save.
+                preparation = {**preparation, "pending_cleanup": False,
+                               "finalization": finalization}
+            _write_meta_fields(staging, {"map_id": map_id, "engine": "slam_toolbox", "note": note,
+                                        "session_id": session.status()["session_id"], "nodes": graph["nodes"]})
+            if preparation:
+                (Path(staging)/"local-update-history.json").write_text(json.dumps({
+                    "preparation": preparation,
+                    "saved_from": preparation.get("source_map_id", base_id or ""),
+                    "saved_at": time.time()}, indent=2))
+            if lifecycle.current().get("mode") == "mapping":
+                _slam_session().check_health()
+            _atomic_publish_map_dir(staging, map_dir)
+            staging = ""
+            _mark_finalized()
+            return {"ok": True, "map_id": map_id, "artifact_path": map_dir,
+                    "detail": f"saved consistent graph ({graph['nodes']} nodes); mapping was not paused"}
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)}
+    finally:
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+
 
 # ── pose_estimate ─────────────────────────────────────────────────────────────
+@_slam_command
 def pose_estimate_impl(x: float, y: float, theta: float,
                        cov_xy: float = 0.0, cov_theta: float = 0.0,
                        run_id: int | None = None) -> dict:
@@ -181,6 +714,8 @@ def pose_estimate_impl(x: float, y: float, theta: float,
         return {"ok": False, "detail": "pose coordinates must be numbers"}
     if not all(math.isfinite(value) for value in seed):
         return {"ok": False, "detail": "pose coordinates must be finite"}
+    if active_algo() == "slam_toolbox" and checkpoint_restore_waiting():
+        return {"ok": False, "detail": "Checkpoint restore is waiting for robot placement. Use the confirmation button first."}
     node = _get_node()
     if node is None:
         return {"ok": False, "detail": "rclpy node unavailable (ROS not running?)"}
@@ -300,6 +835,8 @@ def list_maps_impl() -> dict:
             has_artifact = all(os.path.isfile(f) for f in graph)
             if not has_artifact:
                 artifact_ok, artifact_detail = False, "missing spatial artifact"
+            elif engine_name == "rtabmap":
+                artifact_ok, artifact_detail = _sqlite_listing_check(db)
             elif ops is not None:
                 artifact_ok, artifact_detail = ops.graph_ready(d)
             else:
@@ -329,6 +866,33 @@ def list_maps_impl() -> dict:
 
 
 # ── load_map ──────────────────────────────────────────────────────────────────
+def _drop_partial_optimized_map(db_path: str) -> None:
+    """Remove the optimized record (poses and grid) of `db_path` when it covers only part of the map.
+
+    A database saved under Rtabmap/MemoryThr or Rtabmap/TimeThr stores the record for Working Memory
+    only, and RTAB-Map reuses it in localization; without it RTAB-Map optimizes every node at load.
+    """
+    try:
+        with sqlite3.connect(db_path) as con:
+            (blob,) = con.execute("SELECT opt_ids FROM Admin").fetchone() or (None,)
+            if not blob:
+                return
+            # A zlib-compressed int32 matrix followed by its rows, cols and type.
+            rows, cols, _ = struct.unpack("<3i", blob[-12:])
+            optimized = set(struct.unpack(f"<{rows * cols}i", zlib.decompress(blob[:-12])))
+            # Nodes of the graph: linked to another node and not intermediate. Landmarks have
+            # negative ids.
+            linked = {node for (node,) in con.execute(
+                "SELECT DISTINCT from_id FROM Link JOIN Node ON Node.id = from_id "
+                "WHERE from_id > 0 AND to_id > 0 AND from_id != to_id AND weight >= 0")}
+            # A record of the whole graph can lack a few nodes that joined after the last optimization.
+            if len(linked - optimized) > 0.02 * len(linked):
+                con.execute("UPDATE Admin SET opt_ids = NULL, opt_poses = NULL, opt_map = NULL")
+    except (sqlite3.Error, struct.error, zlib.error) as e:
+        # Older schemas have no opt_ids; the load still works, with the record as saved.
+        log.warning("could not check the optimized record in %s: %s", db_path, e)
+
+
 def _runtime_db_copy(saved_db: str, map_id: str) -> str:
     """Copy an immutable saved DB to a runtime DB used by RTAB-Map.
 
@@ -340,17 +904,47 @@ def _runtime_db_copy(saved_db: str, map_id: str) -> str:
     """
     os.makedirs(RUNTIME_DB_DIR, exist_ok=True)
     safe_id = _sanitize_map_id(map_id)
-    for old in glob.glob(os.path.join(RUNTIME_DB_DIR, f"{safe_id}-*.db")):
+    stamp = int(time.time() * 1000)
+    while True:
+        runtime_db = os.path.join(RUNTIME_DB_DIR, f"{safe_id}-{stamp}.db")
         try:
-            os.remove(old)
-        except OSError:
-            pass
-    runtime_db = os.path.join(RUNTIME_DB_DIR, f"{safe_id}-{int(time.time() * 1000)}.db")
-    shutil.copy2(saved_db, runtime_db)
-    db_ok, db_detail = _sqlite_quick_check(runtime_db)
-    if not db_ok:
-        raise RuntimeError(f"runtime db copy failed integrity check: {db_detail}")
+            # A file of its own, also when two copies start in the same millisecond.
+            os.close(os.open(runtime_db, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            break
+        except FileExistsError:
+            stamp += 1
+    try:
+        shutil.copy2(saved_db, runtime_db)
+        db_ok, db_detail = _sqlite_quick_check(runtime_db)
+        if not db_ok:
+            raise RuntimeError(f"runtime db copy failed integrity check: {db_detail}")
+        _drop_partial_optimized_map(runtime_db)
+    except BaseException:
+        # RTAB-Map has not been asked to open it.
+        _remove_file(runtime_db)
+        raise
     return runtime_db
+
+
+def _remove_file(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError as e:
+        log.warning("could not remove runtime database %s: %s", path, e)
+
+
+def _remove_old_runtime_copies(map_id: str, keep: str) -> None:
+    """Remove the runtime copies of `map_id` other than `keep`, and RTAB-Map's backups of them.
+
+    Only for the moment RTAB-Map has acknowledged opening `keep`: until then it can have any
+    earlier copy open, and it saves the open database when it swaps.
+    """
+    safe_id = _sanitize_map_id(map_id)
+    for path in glob.glob(os.path.join(RUNTIME_DB_DIR, f"{safe_id}-*.db*")):
+        stem, _, stamp = os.path.basename(path).removesuffix(".back").removesuffix(".db").rpartition("-")
+        # The exact id: "office" must not take the copies of "office-annex".
+        if stem == safe_id and stamp.isdigit() and path != keep:
+            _remove_file(path)
 
 
 def _publish_full_map(node, timeout_s: float = 30.0) -> tuple[bool, str]:
@@ -435,30 +1029,15 @@ def _confirm_engine_pose(node, grid) -> tuple[bool, str]:
 def live_pose(node, timeout_s: float = 5.0):
     """The engine's own current pose in the map frame, from tf."""
     try:
-        import tf2_ros
-        from rclpy.duration import Duration
-        from rclpy.time import Time
+        from mapping_rbnx.tf_lookup import lookup_transform
+        base = os.environ.get("MAPPING_BASE_FRAME", "base_link")
+        frame = os.environ.get("MAPPING_MAP_FRAME", "map")
+        tf = lookup_transform(node, frame, base, timeout_s)
     except Exception:  # noqa: BLE001
         return None
-    buf = tf2_ros.Buffer()
-    listener = tf2_ros.TransformListener(buf, node, spin_thread=False)
-    deadline = time.monotonic() + timeout_s
-    base = os.environ.get("MAPPING_BASE_FRAME", "base_link")
-    frame = os.environ.get("MAPPING_MAP_FRAME", "map")
-    while time.monotonic() < deadline:
-        try:
-            tf = buf.lookup_transform(frame, base, Time(), Duration(seconds=0.2))
-        except Exception:  # noqa: BLE001
-            time.sleep(0.2)
-            continue
-        finally:
-            pass
-        t, q = tf.transform.translation, tf.transform.rotation
-        del listener
-        return (t.x, t.y, math.atan2(2.0 * (q.w * q.z + q.x * q.y),
-                                     1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
-    del listener
-    return None
+    t, q = tf.transform.translation, tf.transform.rotation
+    return (t.x, t.y, math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                                1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
 
 
 def _confirm_against_map(node, grid, pose, require_scan: bool = False) -> tuple[bool, str]:
@@ -476,14 +1055,21 @@ def _confirm_against_map(node, grid, pose, require_scan: bool = False) -> tuple[
 
 class _LocalizationBackend:
     """ROS operations for LocalizationFlow; no UI/session state lives here."""
-    def __init__(self, node, ops, map_dir, map_id):
+    def __init__(self, node, ops, map_dir, map_id, *, target_mode="localization", graph_info=None,
+                 baseline_grid=None, restored_from=None):
         self.node, self.ops = node, ops
         self.map_dir, self.map_id = map_dir, map_id
         self.grid = None
         self.engine_started = False
+        self.target_mode, self.graph_info = target_mode, graph_info
+        self.baseline_grid, self.restored_from = baseline_grid, restored_from
+        self.odom_anchor = None
+        self.recovered_odom = None
+        self.filter_message = None
 
     def prepare(self, run):
-        ok, detail = self.ops.stop_engine()
+        with _SLAM_OPERATION:
+            ok, detail = self.ops.stop_engine()
         if not ok:
             raise RuntimeError(detail)
         run.check()
@@ -491,14 +1077,78 @@ class _LocalizationBackend:
         # Pin occupancy inputs for this initialization run. The original map_dir
         # remains the source of the SLAM graph during handover.
         self.grid_dir = effective_directory(self.map_dir)
+        tracking_source = self.map_dir
+        if self.target_mode == "mapping" and active_algo() == "slam_toolbox":
+            # Old exports may have clipped Karto's outermost endpoint cells.
+            # Rebuild a PRIVATE view of the immutable graph for initialization;
+            # retain explicit grid edits as the user's localization surface.
+            import tempfile
+            from .slam_checkpoints import inspect_graph
+            self.reentry_grid = tempfile.TemporaryDirectory(prefix="slam-reentry-grid-")
+            tracking_source = self.reentry_grid.name
+            for name in engines.SlamToolboxOps.graph_files:
+                shutil.copy2(os.path.join(self.map_dir,name),os.path.join(tracking_source,name))
+            inspect_graph(tracking_source)
+            if self.grid_dir == self.map_dir:
+                self.grid_dir = tracking_source
         self.grid = localizers.load_grid(self.grid_dir)
-        self.tracking_grid = (self.grid if self.grid_dir == self.map_dir
-                              else localizers.load_grid(self.map_dir))
+        self.tracking_grid = (self.grid if self.grid_dir == tracking_source
+                              else localizers.load_grid(tracking_source))
         if self.grid is None or self.tracking_grid is None:
             raise RuntimeError("saved occupancy grid unavailable")
+        if self.target_mode == "mapping":
+            from .slam_regions import pending_update, excluded_ray
+            preparation = pending_update(self.map_dir)
+            if preparation:
+                for grid in (self.grid, self.tracking_grid):
+                    grid.excluded_ray = excluded_ray(preparation)
+            from collections import OrderedDict, deque
+            import tf2_ros
+            from rclpy.duration import Duration
+            from geometry_msgs.msg import PoseWithCovarianceStamped
+            from sensor_msgs.msg import LaserScan
+            from rclpy.qos import qos_profile_sensor_data
+            self.odom_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=60))
+            self.first_poses = deque(maxlen=20)
+            self.scans = OrderedDict()
+            def scan_sample(msg):
+                self.scans[(msg.header.stamp.sec,msg.header.stamp.nanosec)] = msg
+                while len(self.scans)>300:
+                    self.scans.popitem(last=False)
+            def setup(receiver_node):
+                self.odom_listener = tf2_ros.TransformListener(self.odom_buffer, receiver_node, spin_thread=False)
+                receiver_node.create_subscription(LaserScan, self.ops._scan_topic,
+                    scan_sample, qos_profile_sensor_data)
+                receiver_node.create_subscription(PoseWithCovarianceStamped, "/pose", self.first_poses.append, 20)
+                receiver_node.create_subscription(PoseWithCovarianceStamped,
+                    localizers.POSE_TOPIC, lambda msg: setattr(self, "filter_message", msg), 20)
+            def teardown():
+                listener = getattr(self, "odom_listener", None)
+                if listener is not None:
+                    listener.unregister()
+            from .ros_runtime import ObservationWorker
+            self.observation_worker = ObservationWorker(self.node, setup, teardown)
 
     def match(self, run):
-        return localizers.match_statically(self.node, self.grid)
+        observer = getattr(self, "observation_worker", None)
+        if observer is not None:
+            observer.check()
+        # A saved partial graph needs wider hypothesis retention. Do not alter
+        # the mature ordinary-localization or any RTAB path.
+        search = ({"fine_candidate_budget": 256}
+                  if self.target_mode == "mapping" and active_algo() == "slam_toolbox" else {})
+        if self.target_mode == "mapping" and hasattr(self, "odom_buffer"):
+            def capture_odom(scan):
+                from rclpy.time import Time
+                from rclpy.duration import Duration
+                from .slam_motion import tuple_from_transform
+                # Pin odometry before the CPU search: the scan can outlive TF history.
+                self.recovered_odom = tuple_from_transform(self.odom_buffer.lookup_transform(
+                    self.ops._odom_frame, self.ops._base_frame,
+                    Time.from_msg(scan.header.stamp), Duration(seconds=.5)))
+            search["on_scan"] = capture_odom
+        result = localizers.match_statically(self.node, self.grid, **search)
+        return result
 
     @staticmethod
     def conclusive(match):
@@ -529,6 +1179,16 @@ class _LocalizationBackend:
             run.check()
             if not ok:
                 return None, detail
+            if self.target_mode == "mapping" and self.filter_message is not None:
+                from rclpy.time import Time
+                from rclpy.duration import Duration
+                from .slam_motion import tuple_from_transform
+                message = self.filter_message
+                self.recovered_odom = tuple_from_transform(self.odom_buffer.lookup_transform(
+                    self.ops._odom_frame,self.ops._base_frame,Time.from_msg(message.header.stamp),Duration(seconds=.5)))
+                p,q=message.pose.pose.position,message.pose.pose.orientation
+                pose=(p.x,p.y,math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)))
+                return pose, f"Recovered by {localizers.name()}: {detail}"
             return localizers.current_pose(self.node) or pose, f"Recovered by {localizers.name()}: {detail}"
         finally:
             localizers.stop()
@@ -538,11 +1198,55 @@ class _LocalizationBackend:
         localizers.stop()
 
     def verify(self, run, pose):
+        observer = getattr(self, "observation_worker", None)
+        if observer is not None:
+            observer.check()
+        if self.target_mode == "mapping":
+            from .slam_motion import advance, tuple_from_transform
+            from rclpy.time import Time
+            from rclpy.duration import Duration
+            # Require three independent live scans. Transport the seed using
+            # odom so manual movement during verification does not stale it.
+            deadline = time.monotonic()+5.
+            while not self.odom_buffer.can_transform(self.ops._odom_frame, self.ops._base_frame, Time()):
+                run.check()
+                if time.monotonic() >= deadline:
+                    return False, "odometry TF unavailable for mapping initialization"
+                time.sleep(.02)
+            self.odom_anchor = (self.recovered_odom if run.seed is None and self.recovered_odom is not None else
+                tuple_from_transform(self.odom_buffer.lookup_transform(self.ops._odom_frame, self.ops._base_frame, Time())))
+            for _ in range(3):
+                run.check()
+                scan = localizers._next_scan(self.node, 6.)
+                if scan is None:
+                    return False, "no live laser for mapping initialization"
+                odom = tuple_from_transform(self.odom_buffer.lookup_transform(
+                    self.ops._odom_frame, self.ops._base_frame, Time.from_msg(scan.header.stamp), Duration(seconds=.5)))
+                current = advance(pose, self.odom_anchor, odom)
+                from .slam_regions import retained_start
+                reason = retained_start(self.map_dir, current, self.tracking_grid)
+                if reason:
+                    return False, reason
+                offset = localizers.sensor_offset_xy(self.node, scan.header.frame_id)
+                for grid in (self.grid, self.tracking_grid):
+                    fit, detail = localizers.scan_fit_of(grid, scan, current, offset)
+                    if fit < localizers.SCAN_FIT_MIN:
+                        return False, f"initial pose rejected by live laser ({fit:.0%}): {detail}"
+            self.handover_seed, self.odom_anchor = current, odom
+            return True, "three live scans verified; odometry anchored for moving handover"
         return _confirm_against_map(self.node, self.grid, pose, require_scan=True)
 
     def handover(self, run, pose):
+        observer = getattr(self, "observation_worker", None)
+        if observer is not None:
+            observer.check()
         self.engine_started = True
-        ok, detail = self.ops.switch_mode(self.node, "localization", self.map_dir, self.map_id, 30.0, pose)
+        with _SLAM_OPERATION:
+            if self.target_mode == "mapping":
+                pose = self.handover_seed
+                ok, detail = self.ops._start_mapping_node(self.map_dir, pose, self.odom_anchor)
+            else:
+                ok, detail = self.ops.switch_mode(self.node, "localization", self.map_dir, self.map_id, 30.0, pose)
         run.check()
         if not ok:
             return False, detail
@@ -550,25 +1254,130 @@ class _LocalizationBackend:
         run.check()
         if not ok:
             return False, ready
-        if run.cancelled.wait(3.0):
-            run.check()
-        ok, verified = _confirm_engine_pose(self.node, self.tracking_grid)
+        if self.target_mode == "mapping":
+            ok, verified = self._verify_mapping_handover(run, pose)
+        else:
+            if run.cancelled.wait(3.0):
+                run.check()
+            ok, verified = _confirm_engine_pose(self.node, self.tracking_grid)
+        if ok and self.target_mode == "mapping":
+            import tempfile
+            from .slam_checkpoints import inspect_graph,validate_reference
+            with _SLAM_OPERATION, tempfile.TemporaryDirectory(prefix="slam-handover-") as tmp:
+                run.check()
+                saved, why = self.ops.snapshot(self.node, tmp, 30.)
+                if not saved:
+                    return False, why
+                graph = inspect_graph(tmp)
+                graph.update(validate_reference(tmp,{"reference_nodes":self.graph_info.get("reference_nodes",{}) if self.graph_info else {}}))
+                ids = {json.loads(s)["id"] for s in Path(tmp,"nodes.jsonl").read_text().splitlines()}
+                if self.graph_info and not set(self.graph_info.get("node_ids", [])).issubset(ids):
+                    return False, "loaded graph is missing baseline nodes"
+                run.check()
+                from std_srvs.srv import Trigger
+                released,response = engines._call_service(self.node,Trigger,"/slam_scan_gate/release_frame",Trigger.Request(),5.)
+                if not released or not response.success:
+                    return False, f"verified map frame could not be released: {response}"
+                lifecycle.set_mode("mapping")
+                _slam_session().begin(base_map_id=self.map_id, baseline_grid=self.baseline_grid,
+                    parent=self.restored_from, metadata={"generation": lifecycle.current()["generation"],
+                    "baseline_nodes": self.graph_info["nodes"] if self.graph_info else 0,
+                    "reference_nodes": self.graph_info.get("reference_nodes", {}) if self.graph_info else {},
+                    "guard_anchor": self.guard_anchor,
+                    "local_update": _local_update_provenance(self.map_dir)})
+                _slam_session().request("session_start")
+                verified += f"; {graph['nodes']} nodes, old graph retained"
         return ok, f"{detail}; {verified}"
+
+    def _verify_mapping_handover(self, run, seed):
+        from .slam_motion import advance, tuple_from_transform
+        from rclpy.time import Time
+        from rclpy.duration import Duration
+        deadline = time.monotonic()+20.
+        while not self.first_poses:
+            run.check()
+            from rcl_interfaces.srv import GetParameters
+            ok, response = engines._call_service(self.node,GetParameters,"/slam_scan_gate/get_parameters",
+                GetParameters.Request(names=["bootstrap_state"]),1.)
+            if ok and response.values and response.values[0].string_value.startswith("failed:"):
+                return False,response.values[0].string_value
+            if time.monotonic() >= deadline:
+                return False, "mapping engine did not produce an initial pose"
+            time.sleep(.02)
+        # A stationary robot legitimately adds just one node. Do not require
+        # motion merely to obtain three native outputs: three input scans were
+        # already verified before loading. Check any immediately available
+        # native corrections, including the mandatory first one.
+        run.cancelled.wait(.2)
+        run.check()
+        # Verify the INITIAL scan timestamps, rather than the robot's later
+        # position after it may already have entered previously unknown space.
+        fits = []
+        for number, message in enumerate(list(self.first_poses)[:3]):
+            scan = self.scans.get((message.header.stamp.sec,message.header.stamp.nanosec))
+            if scan is None:
+                return False, "initial mapping scan was not retained for verification"
+            odom = tuple_from_transform(self.odom_buffer.lookup_transform(self.ops._odom_frame,
+                self.ops._base_frame, Time.from_msg(message.header.stamp), Duration(seconds=.5)))
+            expected = advance(seed,self.odom_anchor,odom)
+            p,q = message.pose.pose.position,message.pose.pose.orientation
+            actual = (p.x,p.y,math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)))
+            distance = math.hypot(actual[0]-expected[0],actual[1]-expected[1])
+            angle = abs(math.atan2(math.sin(actual[2]-expected[2]),math.cos(actual[2]-expected[2])))
+            travel = math.hypot(expected[0]-seed[0],expected[1]-seed[1])
+            if number == 0 and travel>1.:
+                return False, "robot moved more than 1 m before graph handover; initialize closer to a known area"
+            if distance>.1 or angle>math.radians(3):
+                return False, f"mapping handover departed from verified odometry ({distance:.2f} m, {math.degrees(angle):.1f} deg)"
+            fit, detail = localizers.scan_fit_of(self.tracking_grid,scan,actual,
+                localizers.sensor_offset_xy(self.node,scan.header.frame_id))
+            fits.append(fit)
+            # A new viewpoint can expose previously unseen surfaces. Initial
+            # localization was already laser-verified on THREE scans; after
+            # motion, use short-baseline odometry and graph identity to verify
+            # transport, rather than demanding the old grid explain new space.
+            if travel<.1 and fit<localizers.SCAN_FIT_MIN:
+                return False, f"initial mapping scan rejected ({fit:.0%}): {detail}"
+            self.guard_anchor = {"stamp": Time.from_msg(message.header.stamp).nanoseconds,
+                                 "pose": actual, "odom": odom}
+        return True, f"initial mapping poses match verified seed and odometry; old-grid laser fits {fits}"
 
     def cleanup(self, run, completed):
         localizers.stop()
         if self.engine_started and not completed:
-            self.ops.stop_engine()
+            with _SLAM_OPERATION:
+                self.ops.stop_engine()
+                if self.target_mode == "mapping":
+                    _slam_session().suspend()
+                    lifecycle.set_mode("localization")
+        observer = getattr(self, "observation_worker", None)
+        if observer is not None:
+            observer.close()
+        private_grid = getattr(self, "reentry_grid", None)
+        if private_grid is not None:
+            private_grid.cleanup()
 
 
-def _begin_relocalization(node, ops, map_dir: str, map_id: str, seed) -> tuple[bool, str]:
+def _begin_relocalization(node, ops, map_dir: str, map_id: str, seed, *, _restore_token=None) -> tuple[bool, str]:
     if active_algo() != "slam_toolbox":
         return False, "initial localization is only supported by slam_toolbox"
     if ops is None:
         return False, "no engine to hand a recovered pose to"
     live = lifecycle.current()
-    run_id = _LOCALIZATION.start(_LocalizationBackend(node, ops, map_dir, map_id),
+    target = _SLAM_REENTRY
+    if target and target.get("awaiting_confirmation"):
+        if not _restore_token or _restore_token != target.get("restore_token"):
+            return False, "Checkpoint restore is waiting for robot placement confirmation. Localization is not yet allowed."
+    if target:
+        _slam_session().suspend()
+    backend = (_LocalizationBackend(node, ops, target["source"], map_id, target_mode=target["mode"],
+                graph_info=target["graph"], baseline_grid=target["baseline"], restored_from=target["parent"])
+               if target else _LocalizationBackend(node, ops, map_dir, map_id))
+    run_id = _LOCALIZATION.start(backend,
                                 map_id, int(live.get("generation") or 0), seed)
+    if target and target.get("awaiting_confirmation"):
+        target["confirmed_at"] = time.time()
+        target["awaiting_confirmation"] = False
     return True, f"initial localization run {run_id} started; searching the saved map"
 
 
@@ -622,6 +1431,8 @@ def _finish_target_map_wait(node, barrier: dict, timeout_s: float) -> tuple[bool
     )
 
 
+@_slam_command
+@_rtabmap_command
 def load_map_impl(map_id: str, mode: str = "localization",
                   has_initial_pose: bool = False,
                   x: float = 0.0, y: float = 0.0, theta: float = 0.0) -> dict:
@@ -632,6 +1443,9 @@ def load_map_impl(map_id: str, mode: str = "localization",
     localization mode, then forces a full optimized map publish so /map reflects
     the saved artifact instead of the previous live mapping session.
     """
+    global _SLAM_REENTRY, _engine_db_unknown
+    if active_algo() == "slam_toolbox" and mode == "mapping":
+        return start_mapping_impl(map_id, has_initial_pose, x, y, theta)
     map_id = _sanitize_map_id(map_id)
     requested_mode = (mode or "localization").strip().lower()
     if requested_mode not in ("localization", "mapping"):
@@ -663,6 +1477,10 @@ def load_map_impl(map_id: str, mode: str = "localization",
         return {"ok": False, "detail": "rclpy node unavailable (ROS not running?)"}
 
     try:
+        if algo == "slam_toolbox":
+            _LOCALIZATION.cancel()
+            _slam_session().suspend()
+            _SLAM_REENTRY = None
         started = time.monotonic()
         log.info("load_map[%s] stage=prepare source=%s requested_mode=%s", map_id,
                  source_path, requested_mode)
@@ -732,23 +1550,34 @@ def load_map_impl(map_id: str, mode: str = "localization",
         log.info("load_map[%s] stage=switch_mode target=localization", map_id)
         ok2, info2 = _set_mode(node, mode)
         if not ok2:
+            # RTAB-Map was never asked to open this copy.
+            _remove_file(runtime_db)
             return {"ok": False, "detail": f"failed to switch localization before load: {info2}"}
         # RTAB-Map is in localization from here on, whether or not the rest of
         # the load succeeds. Publish that before the database swap so a load
         # that fails half way cannot leave consumers reading the old mode.
         lifecycle.set_mode(mode)
+        ok2, info2 = _apply_memory_params(
+            node, mode, float(os.environ.get("MAPPING_SET_MODE_TIMEOUT_S", "60")))
+        if not ok2:
+            _remove_file(runtime_db)
+            return {"ok": False, "detail": f"failed to set RTAB-Map's memory parameters before load: {info2}"}
 
         load_timeout_s = float(os.environ.get("MAPPING_LOAD_DATABASE_TIMEOUT_S", "180"))
         log.info("load_map[%s] stage=load_database runtime_db=%s timeout=%.1fs",
                  map_id, runtime_db, load_timeout_s)
         ok, load_detail = _load_database(node, runtime_db, load_timeout_s)
         if not ok:
+            # RTAB-Map may have opened the new database, or may open it yet.
+            _engine_db_unknown = True
             return {"ok": False,
-                    "detail": f"load_database failed: {load_detail} after {load_timeout_s:.0f}s"}
+                    "detail": f"load_database failed: {load_detail} after {load_timeout_s:.0f}s; "
+                              "which database RTAB-Map has open is unknown until a load succeeds"}
         # The swap succeeded: runtime_db is the live database now. Record it
         # here rather than in the callers, so a save_map issued after a web UI
         # load snapshots this database and not the pre-load one.
         set_active_db(runtime_db)
+        _remove_old_runtime_copies(map_id, keep=runtime_db)
 
         # The database load is the map-identity authority. Publish that
         # identity before waiting for occupancy so consumers can bind the
@@ -808,7 +1637,10 @@ def load_map_impl(map_id: str, mode: str = "localization",
 # entry points: whichever one an operator uses, the next save_map snapshots the
 # database RTAB-Map is actually writing.
 _active_db: str = ""
+_cloud_topic: str = ""
 _finalized: bool = False
+# After a load_database that did not answer, _active_db may not be the database RTAB-Map has open.
+_engine_db_unknown: bool = False
 
 
 def _rtabmap_graph_ready(map_dir: str) -> tuple[bool, str]:
@@ -910,9 +1742,21 @@ def set_active_db(path: str) -> None:
     with the resolved startup database_path, and by load_map_impl once
     RTAB-Map has switched onto a runtime copy.
     """
-    global _active_db, _finalized
+    global _active_db, _finalized, _engine_db_unknown
     _active_db = path or ""
     _finalized = False
+    _engine_db_unknown = False
+
+
+def set_cloud_topic(topic: str) -> None:
+    """Record the cloud topic Atlas registered; snapshots read only that one."""
+    global _cloud_topic
+    _cloud_topic = topic or ""
+
+
+def snapshot_cloud_args() -> list[str]:
+    """save_map.py arguments selecting the registered cloud topic."""
+    return ["--cloud-topic", _cloud_topic] if _cloud_topic else []
 
 
 def get_active_db() -> str:
@@ -948,6 +1792,9 @@ def get_pose_impl(timeout_s: float = 2.0) -> dict:
     (PoseWithCovarianceStamped on POSE_TOPIC). Returns
     {ok, x, y, theta (yaw rad), frame_id, detail}. ok=False with a hint if no
     pose arrives within timeout_s (mapping not localized / not publishing)."""
+    if active_algo() == "slam_toolbox" and checkpoint_restore_status_impl()["preview"]:
+        return {"ok": False, "x": 0.0, "y": 0.0, "theta": 0.0, "frame_id": "",
+                "detail": "Checkpoint preview only; live localization is not verified."}
     node = _get_node()
     if node is None:
         return {"ok": False, "x": 0.0, "y": 0.0, "theta": 0.0, "frame_id": "",
@@ -990,15 +1837,95 @@ def get_pose_impl(timeout_s: float = 2.0) -> dict:
 
 
 # ── switch_mode ───────────────────────────────────────────────────────────────
+# The memory parameters RTAB-Map was mapping with before a load lifted them, so that mapping
+# can get them back. None while nothing is lifted.
+_mapping_memory_cap: dict[str, str] | None = None
+_MEMORY_CAP_PARAMS = ("Rtabmap/MemoryThr", "Rtabmap/TimeThr")
+
+
+def _is_zero(value: str) -> bool:
+    try:
+        return float(value) == 0
+    except ValueError:
+        return False
+
+
+def _apply_memory_params(node, mode: str, timeout_s: float) -> tuple[bool, str]:
+    """Make RTAB-Map hold every node of the database it opens next (`localization`), or map with
+    the cap it had before that (`mapping`).
+
+    A Working Memory cap is a mapping setting. Kept for a loaded map it would leave /map and loop
+    closure with only as many of its nodes as the cap allows.
+    """
+    global _mapping_memory_cap
+    from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+    from rcl_interfaces.srv import GetParameters, SetParameters
+    from std_srvs.srv import Empty
+    names = [*_MEMORY_CAP_PARAMS, "Mem/InitWMWithAllNodes"]
+    ok, res = _call_service(node, GetParameters, f"{RTABMAP_NS}/get_parameters",
+                            GetParameters.Request(names=names), timeout_s=timeout_s)
+    if not ok:
+        return False, str(res)
+    if len(res.values) != len(names):
+        return False, "rtabmap did not report its memory parameters"
+    *cap, init_all = (value.string_value for value in res.values)
+    lifted = init_all == "true" and all(map(_is_zero, cap))
+    if mode == "localization":
+        if not lifted:
+            # These are the values this engine maps with, whichever launch set them.
+            _mapping_memory_cap = dict(zip(_MEMORY_CAP_PARAMS, cap))
+        wanted = {**dict.fromkeys(_MEMORY_CAP_PARAMS, "0"), "Mem/InitWMWithAllNodes": "true"}
+    elif not lifted or _mapping_memory_cap is None:
+        # Nothing of ours to give back: this engine, possibly started since, has its own values.
+        _mapping_memory_cap = None
+        return True, ""
+    else:
+        wanted = {**_mapping_memory_cap, "Mem/InitWMWithAllNodes": "false"}
+    request = SetParameters.Request(parameters=[
+        Parameter(name=n, value=ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=v))
+        for n, v in wanted.items()])
+    ok, res = _call_service(node, SetParameters, f"{RTABMAP_NS}/set_parameters", request, timeout_s=timeout_s)
+    if not ok:
+        return False, str(res)
+    refused = [f"{n}: {r.reason}" for n, r in zip(wanted, res.results) if not r.successful]
+    if refused:
+        return False, f"rtabmap refused {'; '.join(refused)}"
+    # A synchronous point: RTAB-Map uses the new values from here on.
+    ok, res = _call_service(node, Empty, f"{RTABMAP_NS}/update_parameters", Empty.Request(), timeout_s=timeout_s)
+    if not ok:
+        return False, str(res)
+    if mode == "mapping":
+        # Nothing is lifted any more; an engine started later has its own values.
+        _mapping_memory_cap = None
+    return True, ""
+
+
 def _set_mode(node, mode: str) -> tuple[bool, str]:
-    """Call rtabmap's set_mode_localization|set_mode_mapping (std_srvs/Empty)."""
+    """Switch RTAB-Map between localization and mapping; False means the mode did not change.
+
+    Mapping gets back the memory parameters a load lifted. Localization in place keeps the cap and
+    covers the nodes in Working Memory; `load_map` is what brings in a whole map.
+    """
     from std_srvs.srv import Empty
     srv = "set_mode_localization" if mode == "localization" else "set_mode_mapping"
-    mode_timeout_s = float(os.environ.get("MAPPING_SET_MODE_TIMEOUT_S", "60"))
-    ok, res = _call_service(node, Empty, f"{RTABMAP_NS}/{srv}", Empty.Request(), timeout_s=mode_timeout_s)
-    return (ok, srv if ok else f"{res} after {mode_timeout_s:.0f}s")
+    timeout_s = float(os.environ.get("MAPPING_SET_MODE_TIMEOUT_S", "60"))
+    if mode == "mapping":
+        ok, res = _apply_memory_params(node, mode, timeout_s)
+        if not ok:
+            return False, res
+    ok, res = _call_service(node, Empty, f"{RTABMAP_NS}/{srv}", Empty.Request(), timeout_s=timeout_s)
+    if not ok:
+        return False, f"{res} after {timeout_s:.0f}s"
+    # set_mode_* does not record the mode in the parameters that load_database and backup
+    # reinitialize RTAB-Map from; update_parameters does.
+    ok, res = _call_service(node, Empty, f"{RTABMAP_NS}/update_parameters", Empty.Request(), timeout_s=timeout_s)
+    if not ok:
+        log.error("rtabmap is in %s mode but update_parameters failed (%s)", mode, res)
+        return True, f"{srv}; update_parameters failed ({res}): a later load_database or backup can undo the switch"
+    return True, srv
 
 
+@_slam_command
 def relocalize_impl() -> dict:
     """Find the robot again on the map it is already localized on.
 
@@ -1010,9 +1937,11 @@ def relocalize_impl() -> dict:
     """
     if active_algo() != "slam_toolbox":
         return {"ok": False, "detail": "initial localization is only supported by slam_toolbox"}
+    if checkpoint_restore_waiting():
+        return {"ok": False, "detail": "Checkpoint restore is waiting for robot placement confirmation. Automatic and manual localization are blocked."}
     live = lifecycle.current()
     map_id = live.get("map_id") or ""
-    if (live.get("mode") or "") != "localization" or not map_id:
+    if (live.get("mode") or "") != "localization" or (not map_id and not _SLAM_REENTRY):
         return {"ok": False, "detail": "not localizing on a saved map; load one first"}
     node = _get_node()
     if node is None:
@@ -1029,6 +1958,8 @@ def relocalize_impl() -> dict:
             "detail": detail}
 
 
+@_slam_command
+@_rtabmap_command
 def switch_mode_impl(mode: str) -> dict:
     """Flip the running engine between mapping and localization on the map it
     already has — no map load, no restart. Returns {ok, detail}.
@@ -1039,6 +1970,8 @@ def switch_mode_impl(mode: str) -> dict:
     mode the loaded map does not change and something still reports where the
     robot is.
     """
+    if active_algo() == "slam_toolbox" and checkpoint_restore_waiting():
+        return {"ok": False, "detail": "Checkpoint restore is waiting for robot placement confirmation. Switching modes cannot bypass this step."}
     mode = (mode or "").strip().lower()
     if mode not in ("localization", "mapping"):
         return {"ok": False, "detail": f"mode={mode!r} invalid (localization|mapping)"}
@@ -1046,10 +1979,23 @@ def switch_mode_impl(mode: str) -> dict:
     if node is None:
         return {"ok": False, "detail": "rclpy node unavailable (ROS not running?)"}
     algo = active_algo()
+    if algo == "slam_toolbox":
+        if mode == get_mode_impl().get("mode"):
+            return {"ok": True, "detail": f"already in {mode} mode"}
+        if mode == "mapping":
+            current = _LOCALIZATION.snapshot()
+            if current["phase"] != "ready":
+                return {"ok": False, "detail": "finish initial localization before continuing mapping"}
+            pose = live_pose(node)
+            if pose is None:
+                return {"ok": False, "detail": "no current localized pose"}
+            source = _SLAM_REENTRY["source"] if _SLAM_REENTRY else None
+            return start_mapping_impl(lifecycle.current().get("map_id", ""), True, *pose, _source=source)
+        return _localize_current_slam_graph()
     ops = engines.engine_for(algo)
     if ops is None:
         return {"ok": False, "detail": f"{algo} does not implement map persistence"}
-    live = get_mode_impl()
+    live = lifecycle.current()
     map_id = live.get("map_id", "")
     map_dir = os.path.join(MAPS_DIR, map_id) if map_id else ""
     try:
@@ -1067,6 +2013,8 @@ def switch_mode_impl(mode: str) -> dict:
 
 
 # ── reset_map ─────────────────────────────────────────────────────────────────
+@_slam_command
+@_rtabmap_command
 def reset_map_impl() -> dict:
     """Wipe the running rtabmap's map (working memory + live database) and
     restart SLAM from scratch — for when mapping has diverged and you want a
@@ -1077,6 +2025,8 @@ def reset_map_impl() -> dict:
     so the rebuilt map's frame will NOT align with the pre-reset one (origin
     drift). Saved maps on disk are untouched. Returns {ok, detail}.
     """
+    if active_algo() == "slam_toolbox":
+        return start_mapping_impl()
     node = _get_node()
     if node is None:
         return {"ok": False, "detail": "rclpy node unavailable (ROS not running?)"}
@@ -1224,7 +2174,7 @@ def _run_preview_snapshot(map_dir: str) -> bool:
         return False
     try:
         proc = subprocess.run(
-            ["python3", script, "--out-dir", map_dir, "--timeout", "12"],
+            ["python3", script, "--out-dir", map_dir, "--timeout", "12", *snapshot_cloud_args()],
             check=False, timeout=40, text=True, capture_output=True,
         )
         occupancy_ok = os.path.isfile(os.path.join(map_dir, "occupancy.png"))
@@ -1252,6 +2202,8 @@ def _save_map_via_engine(map_id: str, map_dir: str, algo: str, note: str = "") -
     metadata (including which engine wrote it) and publish atomically. Consumers
     and the web UI see one directory layout regardless of engine.
     """
+    if algo == "slam_toolbox":
+        return _save_slam_map(map_id, map_dir, note)
     ops = engines.engine_for(algo)
     if ops is None:
         return {"ok": False, "map_id": map_id, "artifact_path": "",
@@ -1315,6 +2267,7 @@ def _save_map_via_engine(map_id: str, map_dir: str, algo: str, note: str = "") -
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+@_rtabmap_command
 def save_map_impl(map_id: str, note: str = "") -> dict:
     """Snapshot the current SLAM map under {MAPS_DIR}/<map_id>/.
 
@@ -1333,6 +2286,10 @@ def save_map_impl(map_id: str, note: str = "") -> dict:
             # Engine-owned snapshot: same directory layout, same preview and
             # metadata, only the graph file(s) differ (see engines.py).
             return _save_map_via_engine(map_id, map_dir, algo, note)
+        if _engine_db_unknown:
+            return {"ok": False, "map_id": map_id, "artifact_path": "",
+                    "detail": "which database RTAB-Map has open is unknown since a load that did not "
+                              "complete; load a map before saving"}
 
         if os.path.isfile(db_path):
             db_ok, db_detail = _sqlite_quick_check(db_path)

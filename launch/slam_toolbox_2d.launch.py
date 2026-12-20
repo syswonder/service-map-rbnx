@@ -47,7 +47,9 @@ def slam_toolbox_params(*, scan_topic, base_frame, odom_frame, map_frame, use_si
         "resolution": resolution,
         "max_laser_range": max_laser_range,
         "transform_publish_period": 0.02,
-        "map_update_interval": 1.0,
+        # Keep live mapping responsive; saved-map localization needs less
+        # frequent grid reconstruction, independently of scan matching / TF.
+        "map_update_interval": 10.0 if mode == "localization" else 1.0,
         # Scan matching. slam_toolbox's stock values assume a robot that covers
         # ground; an indoor platform creeping at ~0.15 m/s adds a node only every
         # 1.5 s at the stock 0.2 m, and the running window then spans the whole
@@ -82,6 +84,36 @@ def slam_toolbox_params(*, scan_topic, base_frame, odom_frame, map_frame, use_si
     }
 
 
+def regional_rebuild_environment(enabled):
+    """Preload the adapter into this mapping node only, never adapters/localization."""
+    if not enabled:
+        return {}
+    library = os.path.join(_PKG_DIR, "rbnx-build", "slam-graph-tool", "libslam_rebuild_matching.so")
+    if not os.path.isfile(library):
+        raise RuntimeError("build the regional-rebuild matching adapter before starting this preparation")
+    preload = library
+    if os.environ.get("LD_PRELOAD"):
+        preload += ":" + os.environ["LD_PRELOAD"]
+    return {"LD_PRELOAD": preload}
+
+
+def mapping_process_environment(regional, source_graph):
+    """Handle sparse saved graphs in the SLAM process, not the scan/TF helpers."""
+    if regional:
+        # Regional matching already walks actual StateId keys and has its own
+        # empty-reference policy. Do not override it with ordinary matching.
+        return regional_rebuild_environment(True)
+    if not source_graph:
+        return {}
+    library = os.path.join(_PKG_DIR, "rbnx-build", "slam-graph-tool", "libslam_sparse_chains.so")
+    if not os.path.isfile(library):
+        raise RuntimeError("build the saved-graph chain adapter before continuing mapping")
+    preload = library
+    if os.environ.get("LD_PRELOAD"):
+        preload += ":" + os.environ["LD_PRELOAD"]
+    return {"LD_PRELOAD": preload}
+
+
 def _launch_setup(context, *args, **kwargs):
     """Build the node list. Side effects: none."""
     scan_topic = LaunchConfiguration("scan_topic").perform(context)
@@ -104,14 +136,34 @@ def _launch_setup(context, *args, **kwargs):
         travel_distance=travel_distance, travel_heading=travel_heading,
         scan_buffer=scan_buffer, loop_distance=loop_distance)
     sim_time = "true" if use_sim_time else "false"
+    bootstrap = {name: LaunchConfiguration(name).perform(context) for name in (
+        "map_file_name", "start_x", "start_y", "start_yaw",
+        "anchor_odom_x", "anchor_odom_y", "anchor_odom_yaw", "sensor_signature")}
+    gate_args = ["-p", "scan_height_guard_enabled:=" +
+                 LaunchConfiguration("scan_height_guard_enabled").perform(context)]
+    for key, value in bootstrap.items():
+        if value != "":
+            gate_args += ["-p", f"{key}:={value}"]
+    slam_params["scan_topic"] = "/slam_toolbox/input_scan"
+    rebuild_env = mapping_process_environment(
+        LaunchConfiguration("regional_rebuild").perform(context).lower() == "true",
+        bootstrap["map_file_name"])
     # The two adapters are standalone scripts under scripts/, not ros2
     # entrypoints registered in a setup.py, so they are run the same way
     # rtabmap_2d.launch.py runs tf_to_pose: ExecuteProcess with python3.
     return [
+        ExecuteProcess(cmd=["python3", os.path.join(_PKG_DIR, "scripts", "slam_scan_gate.py"),
+                            "--ros-args", "-p", f"use_sim_time:={sim_time}",
+                            "-p", f"scan_topic:={scan_topic}",
+                            "-p", f"map_frame:={map_frame}",
+                            "-p", f"odom_frame:={odom_frame}", "-p", f"base_frame:={base_frame}",
+                            *gate_args], name="slam_scan_gate", output="screen"),
         # The engine's grid goes through map_cover_robot, which publishes /map.
         Node(package="slam_toolbox", executable="async_slam_toolbox_node",
              name="slam_toolbox", output="screen", parameters=[slam_params],
+             additional_env=rebuild_env,
              remappings=[("/map", "/slam_toolbox/map"),
+                         ("/tf", "/slam_toolbox/internal_tf"),
                          ("/map_metadata", "/slam_toolbox/map_metadata")]),
         ExecuteProcess(
             cmd=["python3", os.path.join(_PKG_DIR, "scripts", "map_cover_robot.py"),
@@ -132,6 +184,7 @@ def _launch_setup(context, *args, **kwargs):
         ExecuteProcess(
             cmd=["python3", os.path.join(_PKG_DIR, "scripts", "scan_to_map_outputs.py"),
                  "--scan-topic", scan_topic, "--map-frame", map_frame,
+                 "--cloud-topic", LaunchConfiguration("map_cloud_topic").perform(context),
                  "--base-frame", base_frame,
                  "--ros-args", "-p", f"use_sim_time:={sim_time}"],
             name="scan_to_map_outputs", output="screen"),
@@ -142,11 +195,18 @@ def generate_launch_description() -> LaunchDescription:
     """Declare the arguments start_engine.sh passes and build the stack."""
     return LaunchDescription([
         DeclareLaunchArgument("scan_topic", default_value="/scan"),
+        DeclareLaunchArgument("map_cloud_topic", default_value="/robonix/map/cloud"),
+        DeclareLaunchArgument("scan_height_guard_enabled", default_value="false"),
         DeclareLaunchArgument("base_frame", default_value="base_link"),
         DeclareLaunchArgument("odom_frame", default_value="odom"),
         DeclareLaunchArgument("map_frame", default_value="map"),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("map_mode", default_value="mapping"),
+        DeclareLaunchArgument("map_file_name", default_value=""),
+        DeclareLaunchArgument("regional_rebuild", default_value="false"),
+        DeclareLaunchArgument("sensor_signature", default_value=""),
+        *[DeclareLaunchArgument(name, default_value="0.0") for name in (
+            "start_x", "start_y", "start_yaw", "anchor_odom_x", "anchor_odom_y", "anchor_odom_yaw")],
         DeclareLaunchArgument("resolution", default_value="0.05"),
         DeclareLaunchArgument("max_laser_range", default_value="12.0"),
         # Sized for a slow indoor platform in a room-scale map; start_engine.sh

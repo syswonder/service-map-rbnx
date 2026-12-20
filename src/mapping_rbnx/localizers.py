@@ -404,9 +404,12 @@ def scan_fit_of(grid, msg, pose, sensor_xy=None) -> tuple[float, str]:
         angle += msg.angle_increment
         if not (msg.range_min < r < msg.range_max) or r != r:
             continue
-        valid += 1
         ex = lx + r * math.cos(yaw + a)
         ey = ly + r * math.sin(yaw + a)
+        excluded = getattr(grid, "excluded_ray", None)
+        if excluded is not None and excluded(lx, ly, ex, ey):
+            continue
+        valid += 1
         if grid.occupied_near(ex, ey, SCAN_FIT_TOLERANCE_CELLS):
             hits += 1
             total += 1
@@ -422,7 +425,9 @@ def scan_fit_of(grid, msg, pose, sensor_xy=None) -> tuple[float, str]:
     # scores them 70% while the overlay shows the scan nowhere near the walls.
     # Below this share of the scan, the reading is not a verdict about the pose,
     # it is a verdict about how little of the scan was scored at all.
-    if total < SCAN_FIT_MIN_SCORED * valid:
+    # A cleared region may legitimately remove most of the scan, but a few
+    # accidental wall hits must never suffice to initialize the saved graph.
+    if (getattr(grid, "excluded_ray", None) is not None and total < 30) or total < SCAN_FIT_MIN_SCORED * valid:
         return -1.0, (f"only {total} of {valid} beams ended on mapped ground "
                       f"({total / max(1, valid):.0%}); too little of the scan is "
                       "over the map to judge the pose")
@@ -453,15 +458,12 @@ def sensor_offset_xy(node=None, laser_frame: str = "", base_frame: str = "") -> 
             log.warning("%s=%r is not 'x y'; ignoring", SENSOR_OFFSET_ENV, raw)
     frame = laser_frame or os.environ.get("MAPPING_LASER_FRAME", "")
     base = base_frame or os.environ.get("MAPPING_BASE_FRAME", "base_link")
+    if frame and frame == base:
+        return (0.0, 0.0)
     if node is not None and frame:
         try:
-            import tf2_ros
-            from rclpy.duration import Duration
-            buf = tf2_ros.Buffer()
-            tf2_ros.TransformListener(buf, node, spin_thread=True)
-            import rclpy.time
-            tr = buf.lookup_transform(base, frame, rclpy.time.Time(),
-                                      timeout=Duration(seconds=3.0)).transform.translation
+            from mapping_rbnx.tf_lookup import lookup_transform
+            tr = lookup_transform(node, base, frame, 3.0).transform.translation
             _sensor_offset = (float(tr.x), float(tr.y))
             log.info("laser sits at (%.3f, %.3f) in %s", tr.x, tr.y, base)
             return _sensor_offset
@@ -553,7 +555,29 @@ def _global_match_module():
     return global_match
 
 
-def match_statically(node, grid, timeout_s: float = 8.0):
+def _isolated_static_match(grid, msg, sensor_xy, budget):
+    """Keep CPU search independent of the live ROS process's Python callbacks."""
+    import pickle
+    import sys
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    # The exclusion callback belongs to live verification, not search scoring.
+    snapshot = _Grid(grid.width, grid.height, grid.cells, grid.known,
+                     grid.resolution, grid.origin)
+    scan = SimpleNamespace(ranges=list(msg.ranges), angle_min=msg.angle_min,
+        angle_increment=msg.angle_increment, range_min=msg.range_min, range_max=msg.range_max)
+    with tempfile.TemporaryDirectory(prefix="static-match-") as tmp:
+        request, response = Path(tmp)/"request", Path(tmp)/"response"
+        with request.open("wb") as f:
+            pickle.dump((snapshot, scan, sensor_xy, budget), f)
+        subprocess.run([sys.executable, "-m", "mapping_rbnx.static_match_worker",
+                        str(request), str(response)], check=True, timeout=45.)
+        with response.open("rb") as f:
+            return pickle.load(f)
+
+
+def match_statically(node, grid, timeout_s: float = 8.0, *, fine_candidate_budget=None, on_scan=None):
     """Return the raw Top-K scan match, including ambiguous or low-score fits.
 
     Both automatic relocalization and the public candidate query use this
@@ -574,13 +598,22 @@ def match_statically(node, grid, timeout_s: float = 8.0):
     if msg is None:
         return None, f"no scan on {topic} within {timeout_s:.0f}s"
     try:
-        match = matcher.global_scan_match(
-            grid, msg, sensor_xy=sensor_offset_xy(node, msg.header.frame_id))
+        if on_scan is not None:
+            on_scan(msg)
+        search = {} if fine_candidate_budget is None else {"fine_candidate_budget": fine_candidate_budget}
+        offset = sensor_offset_xy(node, msg.header.frame_id)
+        started = time.monotonic()
+        if fine_candidate_budget is not None:
+            match = _isolated_static_match(grid, msg, offset, fine_candidate_budget)
+        else:
+            match = matcher.global_scan_match(grid, msg, sensor_xy=offset, **search)
+        log.info("static scan search completed in %.2fs", time.monotonic()-started)
     except Exception as e:  # noqa: BLE001
         log.exception("[localizer] static scan matching failed")
         return None, f"static matching failed: {e}"
     if match is None:
         return None, "the scan does not cover enough of the map to place the robot"
+    match.scan_stamp = msg.header.stamp
     return match, ""
 
 

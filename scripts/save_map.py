@@ -15,7 +15,7 @@
 #   <out_prefix>      (legacy; writes <out_prefix>.pcd/.pgm/.yaml/.png)
 #
 # Occupancy + cloud are read from whichever of the candidate latched topics
-# is publishing, so this works for the rtabmap path (/map, /rtabmap/cloud_map)
+# is publishing, so this works for the rtabmap path (/map, /robonix/map/cloud)
 # AND the dlio/adapter path (/robonix/map/occupancy_grid,
 # /robonix/map/cloud_accumulated) without configuration. Override with
 # --occ-topic / --cloud-topic.
@@ -35,13 +35,9 @@ from sensor_msgs.msg import PointCloud2
 from nav_msgs.msg import OccupancyGrid
 
 # Candidate latched topics, tried in order. The robonix contract topics are
-# what consumers see; the engine-native ones (/map, /rtabmap/cloud_map) are
-# what rtabmap actually publishes inside the container.
+# what consumers see; /map is what the engine publishes.
 OCC_TOPICS = ["/map", "/robonix/map/occupancy_grid"]
-CLOUD_TOPICS = ["/rtabmap/cloud_map", "/robonix/map/cloud_accumulated",
-                # slam_toolbox has no cloud of its own; the scan adapter
-                # publishes the accumulated one under the contract topic.
-                "/robonix/map/cloud"]
+CLOUD_TOPICS = ["/robonix/map/cloud_accumulated", "/robonix/map/cloud"]
 
 
 def write_pcd(path, xyz):

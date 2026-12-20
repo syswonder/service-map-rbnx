@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 from . import lifecycle, localizers, map_ops
+from .trust_monitor import TrustMonitor
 
 log = logging.getLogger("mapping_rbnx.webui")
 
@@ -86,6 +87,8 @@ def set_sensor_topics(scan: str = "", cloud: str = "") -> None:
              _sensor_topics["scan"] or "<none>", _sensor_topics["cloud"] or "<none>")
 _subscribed = False
 _sub_lock = threading.Lock()
+_scan_evidence_lock = threading.Lock()
+_scan_evidence = collections.deque(maxlen=12)
 # Keep the dedicated node + executor alive for the process lifetime.
 _webui_node = None
 _webui_exec = None
@@ -201,6 +204,17 @@ def _ensure_subscriptions() -> None:
             if map_ops.active_algo() == "slam_toolbox":
                 from .grid_relay import Relay
                 node._grid_relay = Relay(node, MAP_TOPIC, MAPS_DIR, lifecycle.current, _on_grid, latched)
+                from std_msgs.msg import String
+                def on_gate_status(msg):
+                    try:
+                        data = json.loads(msg.data)
+                        if not isinstance(data, dict):
+                            return
+                        _latest["scan_gate"] = data
+                        _latest["scan_gate_at"] = time.time()
+                    except (ValueError, TypeError):
+                        log.warning("invalid scan gate status")
+                node.create_subscription(String, "/slam_scan_gate/status", on_gate_status, latched)
             else:
                 node.create_subscription(OccupancyGrid, MAP_TOPIC, _on_grid, latched)
             node.create_subscription(PoseWithCovarianceStamped, POSE_TOPIC, _on_pose, 10)
@@ -314,8 +328,8 @@ def _overlay_in_map(kind: str) -> dict:
     tf = _frame_to_map(data.get("frame", ""))
     if tf is None:
         return {"pts": [], "frame": data.get("frame", ""), "stale": True,
-                "why": "no %s -> %s transform: localization is not publishing "
-                       "the map frame" % (data.get("frame", "?"), MAP_FRAME)}
+                "why": "no %s -> %s transform: map frame transform unavailable; "
+                       "check the mapping/localization status above" % (data.get("frame", "?"), MAP_FRAME)}
     tx, ty, yaw = tf
     c, s_ = math.cos(yaw), math.sin(yaw)
     pts = [[round(tx + x * c - y * s_, 3), round(ty + x * s_ + y * c, 3)]
@@ -422,6 +436,8 @@ def _subscribe_range_sensors(node) -> None:
         _latest["scan"] = _scan_points(msg)
         _latest["scan_msg"] = msg
         _latest["scan_at"] = time.time()
+        with _scan_evidence_lock:
+            _scan_evidence.append((lifecycle.current().get("generation"), msg, time.time()))
 
     scan_topic = _sensor_topics.get("scan") or ""
     cloud_topic = _sensor_topics.get("cloud") or ""
@@ -465,21 +481,16 @@ def _grid_to_png(grid, pose=None) -> bytes:
     inversion tried here put free and unknown within twenty greys of each other
     and left only wall outlines -- one state gone, and the map no longer read as
     an occupancy grid at all."""
+    import numpy as np
     from PIL import Image, ImageDraw
     w, h = grid.info.width, grid.info.height
     res = grid.info.resolution
     ox, oy = grid.info.origin.position.x, grid.info.origin.position.y
-    data = grid.data
-    img = Image.new("RGB", (w, h), (128, 128, 128))
-    px = img.load()
-    for j in range(h):
-        row = j * w
-        for i in range(w):
-            v = data[row + i]
-            if v < 0:
-                continue  # unknown → grey
-            c = 255 - int(v * 255 / 100)  # 0→white(free), 100→black(occ)
-            px[i, h - 1 - j] = (c, c, c)  # flip Y so up = +y
+    # ROS uses array('b') and checkpoint previews use NumPy int8. Widen
+    # before multiplying by 255 and flip rows to put positive Y at the top.
+    cells = np.asarray(grid.data, dtype=np.int16).reshape(h, w)
+    gray = np.where(cells < 0, 128, 255 - cells * 255 // 100)
+    img = Image.fromarray(gray[::-1].astype(np.uint8)).convert("RGB")
     if pose is not None and res > 0:
         try:
             p = pose.pose.pose
@@ -529,6 +540,11 @@ TRUST_PERIOD_S = 2.0
 # says what the last quarter-minute looked like, which is what an operator
 # glancing at the page needs to know.
 TRUST_WINDOW = 7
+# SLAM uses a separate runtime evaluator. Keep the RTAB-Map path unchanged.
+_slam_trust_lock = threading.RLock()
+_slam_trust = TrustMonitor(localizers.SCAN_FIT_MIN, WITHDRAW_AFTER_S, TRUST_WINDOW, TRUST_PERIOD_S)
+TRUST_SCAN_MAX_AGE_S = 1.0
+TRUST_BATCH_SPAN_S = .8
 
 
 def _localizer_is_live(max_age_s: float = 5.0) -> bool:
@@ -562,7 +578,153 @@ def _stale_inputs(now: float) -> str:
     return ""
 
 
+def _slam_trust_context():
+    live, run = lifecycle.current(), map_ops._LOCALIZATION.snapshot()
+    return (live.get("map_id", ""), live.get("generation"), run.get("run_id")), live, run
+
+
+def _aligned_scan_evidence(generation, ready_at):
+    """Latest map correction × historical odom/sensor pose at each scan time.
+
+    Never substitute a latest robot pose if historical TF is unavailable.
+    The returned pose is the laser origin, so mounting yaw/translation is
+    included exactly once rather than assuming the scan originates at base.
+    """
+    if _webui_node is None or _tf_buffer is None:
+        return [], "Scan-time TF is unavailable.", False
+    import rclpy
+    now_ns = _webui_node.get_clock().now().nanoseconds
+    odom = os.environ.get("MAPPING_ODOM_FRAME") or localizers._CONFIG.get("odom_frame", "odom")
+    try:
+        correction = _tf_buffer.lookup_transform(MAP_FRAME, odom, rclpy.time.Time())
+        stamp = correction.header.stamp
+        correction_age = (now_ns-stamp.sec*1000000000-stamp.nanosec)/1e9
+        if correction_age > STALE_AFTER_S or correction_age < -STALE_AFTER_S:
+            return [], "Map correction timestamp is stale or outside the clock range.", False
+    except Exception as exc:
+        return [], "Map correction unavailable: " + str(exc), False
+    with _scan_evidence_lock:
+        cached = list(_scan_evidence)
+    if not cached:
+        return [], "No independent laser scans received.", False
+    fresh = {}
+    newest_age = None
+    for epoch, scan, received_at in cached:
+        if epoch != generation or received_at < ready_at:
+            continue
+        stamp = scan.header.stamp
+        ns = stamp.sec*1000000000+stamp.nanosec
+        age = (now_ns-ns)/1e9
+        newest_age = age if newest_age is None else min(newest_age, age)
+        if ns <= 0 or age < -.1 or age > TRUST_SCAN_MAX_AGE_S:
+            continue
+        fresh[(scan.header.frame_id,ns)] = (scan, received_at, age)
+    if not fresh:
+        return [], "No fresh source-timestamped scan in the current localization context.", newest_age is not None and 0 <= newest_age <= TRUST_SCAN_MAX_AGE_S
+    newest = max(key[1] for key in fresh)
+    rows=[];errors=[]
+    for key,(scan,received_at,age) in sorted(fresh.items(),key=lambda p:p[0][1])[-3:]:
+        if (newest-key[1])/1e9 > TRUST_BATCH_SPAN_S:
+            continue
+        try:
+            tf = _tf_buffer.lookup_transform_full(target_frame=MAP_FRAME,
+                target_time=rclpy.time.Time(), source_frame=scan.header.frame_id.lstrip("/"),
+                source_time=rclpy.time.Time.from_msg(scan.header.stamp), fixed_frame=odom)
+            t,q = tf.transform.translation,tf.transform.rotation
+            pose=(t.x,t.y,math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)))
+            if not all(math.isfinite(v) for v in pose):
+                raise ValueError("nonfinite scan-time transform")
+            rows.append(dict(key=key, scan=scan, pose=pose, source_stamp=key[1]/1e9,
+                source_age_s=round(age,4), received_at=received_at,
+                correction_age_s=round(correction_age,4)))
+        except Exception as exc:
+            errors.append(str(exc))
+    return rows, ("Historical scan-time TF unavailable: " + errors[-1]) if errors and not rows else "", False
+
+
+def _slam_localization_trust():
+    context,live,run = _slam_trust_context()
+    if map_ops.checkpoint_restore_waiting() or live.get("mode") != "localization":
+        with _slam_trust_lock:
+            _slam_trust.reset(None)
+        return {}
+    if run.get("map_id") != live.get("map_id", "") or run.get("generation") != live.get("generation"):
+        return {"verdict":"unknown", "threshold":localizers.SCAN_FIT_MIN,
+                "detail":"Waiting for the current map generation to finish localization."}
+    # Runtime monitoring never scores the old engine while initialization owns
+    # the frame; in particular it must not reuse pre-verification PF poses.
+    if run.get("state") == "failed" and run.get("phase") == "failed":
+        with _slam_trust_lock:
+            result=_slam_trust.observe(context,time.monotonic(),[],
+                reason="Localization failed; waiting before retry: "+run.get("detail", ""))
+        return _apply_slam_trust_result(context,result)
+    if run.get("state") != "done" or run.get("phase") != "ready":
+        with _slam_trust_lock:
+            _slam_trust.reset(None)
+        return {"verdict":"unknown", "threshold":localizers.SCAN_FIT_MIN,
+                "detail":"Runtime scan monitoring starts after localization verification."}
+    map_id = live.get("map_id", "")
+    directory = os.path.join(MAPS_DIR,map_id) if map_id else map_ops.localization_map_directory()
+    if not directory:
+        return {}
+    with _slam_trust_lock:
+        if not _slam_trust.due(context,time.monotonic()):
+            result = dict(_slam_trust.result)
+        else:
+            started=time.perf_counter()
+            if _slam_trust.context != context:
+                _slam_trust.reset(context)
+                _slam_trust.grid=localizers.load_grid(directory)
+            rows,reason,pending=_aligned_scan_evidence(context[1],run.get("phase_started_at",0.))
+            observations=[]
+            if _slam_trust.grid is None:
+                rows=[];reason="Saved occupancy grid is unavailable.";pending=False
+            for row in rows:
+                fit,detail=localizers.scan_fit_of(_slam_trust.grid,row.pop("scan"),row["pose"])
+                observations.append(dict(row,fit=fit,detail=detail))
+            # Every score is tied to one source stamp. A repeated HTTP poll is
+            # not independent evidence and cannot advance the withdrawal timer.
+            if rows and all(tuple(r['key']) in _slam_trust.seen for r in rows):
+                pending=True
+            result=_slam_trust.observe(context,time.monotonic(),observations,reason=reason,pending=pending)
+            result['method']='scan_time_batch'
+            result['evaluation_ms']=round((time.perf_counter()-started)*1000,3)
+            _slam_trust.result.update(method='scan_time_batch',evaluation_ms=result['evaluation_ms'])
+            log.info("localization_monitor %s",json.dumps(result))
+    return _apply_slam_trust_result(context,result)
+
+
+def _apply_slam_trust_result(context,result):
+    # Commands always acquire COMMAND before monitor state. Never wait for a
+    # command or cancellation while holding the scoring lock.
+    if result.get('recovery_due'):
+        with map_ops._SLAM_COMMAND:
+            current,cur_live,cur_run=_slam_trust_context()
+            if current==context and cur_live.get('mode')=='localization' and cur_run.get('map_id')==cur_live.get('map_id','') and cur_run.get('generation')==cur_live.get('generation') and ((cur_run.get('phase')=='ready' and cur_run.get('state')=='done') or (cur_run.get('phase')=='failed' and cur_run.get('state')=='failed' and result.get('kind')=='stale')) and not map_ops.checkpoint_restore_waiting():
+                with _slam_trust_lock:
+                    claimed=_slam_trust.claim(context,result.get('seq'))
+                if claimed:
+                    _log_add('load',f"Aligned laser evidence is {result['verdict']} for {result['bad_for_s']:.1f}s; requesting relocalization ({result.get('fit')}).")
+                    out=map_ops.relocalize_impl()
+                    with _slam_trust_lock:
+                        _slam_trust.finish(context,bool(out.get('ok')),time.monotonic())
+                    result['withdrawn']=bool(out.get('ok'))
+                    if not out.get('ok'):
+                        _log_add('load','Automatic relocalization refused: '+out.get('detail',''))
+    # Do not expose a result computed against a superseded map/run.
+    if _slam_trust_context()[0] != context:
+        return {"verdict":"unknown", "threshold":localizers.SCAN_FIT_MIN,
+                "detail":"Localization context changed; waiting for synchronized observations."}
+    return result
+
+
 def _localization_trust() -> dict:
+    if map_ops.active_algo() == "slam_toolbox":
+        return _slam_localization_trust()
+    return _legacy_localization_trust()
+
+
+def _legacy_localization_trust() -> dict:
     """Whether the live pose is supported by the map, recomputed periodically.
 
     Returns {} outside localization mode; otherwise a verdict of `ok`,
@@ -573,15 +735,18 @@ def _localization_trust() -> dict:
     # The lifecycle is what knows which map is loaded; get_mode_impl reports the
     # engine's mode and carries no map id, so reading the id from there returned
     # nothing and the check silently never ran.
+    if map_ops.active_algo() == "slam_toolbox" and map_ops.checkpoint_restore_waiting():
+        return {}  # Intentional operator wait, not a localization failure.
     live = lifecycle.current()
     if (live.get("mode") or "") != "localization":
         return {}
     map_id = live.get("map_id") or ""
-    if not map_id:
+    map_dir = os.path.join(MAPS_DIR,map_id) if map_id else map_ops.localization_map_directory()
+    if not map_dir:
         return {}
-    map_dir = os.path.join(MAPS_DIR, map_id)
-    if _trust["grid_for"] != map_id:
-        _trust.update(grid_for=map_id, grid=localizers.load_grid(map_dir),
+    cache_key = map_id or map_dir
+    if _trust["grid_for"] != cache_key:
+        _trust.update(grid_for=cache_key, grid=localizers.load_grid(map_dir),
                       fit=None, at=0.0, detail="")
     run_id = (map_ops._LOCALIZATION.snapshot()["run_id"]
               if map_ops.active_algo() == "slam_toolbox" else None)
@@ -650,6 +815,9 @@ def _enforce_trust(good: bool, map_id: str, fit: float) -> None:
     """
     if map_ops.active_algo() != "slam_toolbox":
         return
+    if map_ops.checkpoint_restore_waiting():
+        _trust["bad_since"] = 0.0
+        return
     session = map_ops._LOCALIZATION.snapshot()
     if session["map_id"] == map_id and session["state"] == "running":
         # Initial localization already withdrew the engine. Never restart its
@@ -685,6 +853,9 @@ def _localization_state() -> dict:
     once it is tight enough to act on. The spread is reported too, so the page
     can show it shrinking rather than just flipping between two words.
     """
+    if map_ops.active_algo() == "slam_toolbox" and map_ops.checkpoint_restore_waiting():
+        return {"state": "waiting", "phase": "waiting_for_position", "candidates": [],
+                "detail": "Checkpoint map preview is ready. Move the robot into known free space and confirm before localization starts."}
     if map_ops.active_algo() != "slam_toolbox" or not localizers.enabled():
         return {"state": "off"}
     # Configured is not running: in mapping mode the SLAM engine owns the pose
@@ -697,6 +868,44 @@ def _localization_state() -> dict:
         return {"state": "waiting", "phase": "idle", "localizer": localizers.name(), "candidates": []}
     state = {"done": "converged", "running": "converging", "failed": "failed"}.get(session["state"], "waiting")
     return {**session, "state": state, "localizer": localizers.name()}
+
+
+def _mapping_health(session=None):
+    if map_ops.active_algo() != "slam_toolbox":
+        return {"level": "ok", "code": "unsupported", "title": ""}
+    from .mapping_health import mapping_health
+    if session is None:
+        active = getattr(map_ops, "_SLAM_SESSION", None)
+        session = active.status() if active is not None else {}
+    health = mapping_health(session, _latest.get("scan_gate"), _latest.get("scan_gate_at", 0.))
+    scan = _latest.get("scan")
+    if (health["code"] == "healthy" and _webui_node is not None and scan
+            and time.time() - session.get("started_at", time.time()) >= 5.
+            and _frame_to_map(scan.get("frame", "")) is None):
+        return {"level": "warning", "code": "map_tf_unavailable", "title": "Map transform unavailable; scan overlay hidden",
+                "detail": "Scans are still being sent to SLAM, but scan-to-map TF is unavailable. The robot pose cannot be verified.",
+                "action": "Check the mapping engine and TF logs. This alone does not indicate a stopped lidar or failed localization."}
+    return health
+
+
+_mapping_notice_signature = None
+
+
+def _record_mapping_health():
+    global _mapping_notice_signature
+    health = _mapping_health()
+    signature = (health["level"], health["code"], health.get("cause", ""))
+    if signature == _mapping_notice_signature:
+        return
+    previous = _mapping_notice_signature
+    _mapping_notice_signature = signature
+    if health["level"] in {"warning", "error"}:
+        _log_add("protection", health["title"] + "：" + health.get("detail", ""))
+    elif previous and previous[0] in {"warning", "error"}:
+        if health["code"] == "healthy":
+            _log_add("protection", "Mapping warning cleared; scan input has recovered.")
+        else:
+            _log_add("protection", "Mapping status changed: " + health["code"] + "; the previous warning remains in the log.")
 
 
 def _list_saved_maps() -> list[dict]:
@@ -747,7 +956,8 @@ def _static(name: str) -> tuple[int, str, bytes]:
     attack and neither deserves a file.
     """
     if name not in {"index.html", "app.js", "style.css",
-                    "vendor/bootstrap.min.css", "editor.html", "editor.js", "editor.css"}:
+                    "vendor/bootstrap.min.css", "editor.html", "editor.js", "editor.css",
+                    "local-update.html", "local-update.js"}:
         return 404, "text/plain", b"not found"
     path = STATIC_DIR / name
     try:
@@ -824,15 +1034,39 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if p == "/editor":
                 return self._send(*_static("editor.html"))
+            if p == "/local-update":
+                return self._send(*_static("local-update.html"))
             if p.startswith("/api/editor/"):
                 return self._editor_get(p)
             if p == "/" or p == "/index.html":
                 return self._send(*_static("index.html"))
             if p.startswith("/static/"):
                 return self._send(*_static(p[len("/static/"):]))
+            if p == "/api/checkpoints":
+                return self._json(map_ops.list_checkpoints_impl(parse_qs(urlparse(self.path).query).get("scope", ["current"])[0]))
+            if p == "/api/mapping/local_update/preview":
+                try:
+                    query = parse_qs(urlparse(self.path).query)
+                    directory = map_ops.local_rebuild_preview_directory(query.get("preparation_id", [""])[0])
+                    if query.get("image", [""])[0] == "1":
+                        return self._send(200, "image/png", (directory/"occupancy.png").read_bytes())
+                    from .grid_edits import Store
+                    return self._json(dict(Store(directory).metadata(), preview="prepared"))
+                except (ValueError, OSError, KeyError) as exc:
+                    return self._json({"ok": False, "detail": str(exc)}, 400)
+            if p == "/api/mapping/status":
+                return self._json(map_ops.mapping_status_impl())
+            if p == "/api/checkpoints/preview.png":
+                if map_ops.active_algo() != "slam_toolbox":
+                    return self._send(404, "text/plain", b"unsupported")
+                query = parse_qs(urlparse(self.path).query)
+                directory = map_ops._slam_session().store.path(query["session_id"][0], query["checkpoint_id"][0])
+                return self._send(200, "image/png", (directory/"occupancy.png").read_bytes())
             if p == "/api/map.png":
                 _ensure_subscriptions()
-                g = _latest["grid"]
+                g = map_ops.checkpoint_restore_preview_grid() if map_ops.active_algo() == "slam_toolbox" else None
+                if g is None:
+                    g = _latest["grid"]
                 if g is None:
                     return self._send(503, "text/plain", b"no map yet")
                 # Pure occupancy only — the live pose marker is drawn by the
@@ -840,7 +1074,10 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, "image/png", _grid_to_png(g))
             if p == "/api/state":
                 _ensure_subscriptions()
-                g = _latest["grid"]
+                restore = map_ops.checkpoint_restore_status_impl() if map_ops.active_algo() == "slam_toolbox" else {"state": "none", "preview": False}
+                g = map_ops.checkpoint_restore_preview_grid() if map_ops.active_algo() == "slam_toolbox" else None
+                if g is None:
+                    g = _latest["grid"]
                 # Read the mode from map_ops rather than remembering one
                 # here: a mode set by config, MCP or gRPC must show up in this
                 # page too, and a load or reset changes it without the page
@@ -856,16 +1093,21 @@ class _Handler(BaseHTTPRequestHandler):
                       "localization": _localization_state(),
                       "trust": _localization_trust(),
                       "map_id": live.get("map_id", ""),
-                      "generation": live.get("generation", 0)}
+                      "generation": live.get("generation", 0), "checkpoint_restore": restore}
+                if map_ops.active_algo() == "slam_toolbox":
+                    st["mapping_session"] = map_ops.mapping_status_impl()
+                    st["mapping_health"] = _mapping_health(st["mapping_session"])
                 relay = getattr(_webui_node, "_grid_relay", None)
-                if relay is not None:
+                if relay is not None and not restore["preview"]:
                     st["navigation_grid"] = dict(relay.status)
                 if g is not None:
                     st.update(width=g.info.width, height=g.info.height,
                               resolution=round(g.info.resolution, 4),
                               origin_x=g.info.origin.position.x,
                               origin_y=g.info.origin.position.y)
-                cur = _live_pose_xytheta()
+                old_restore_pose = (restore["state"] == "complete" and
+                                    _latest.get("pose_at", 0.) <= restore.get("confirmed_at", 0.))
+                cur = None if restore["preview"] or old_restore_pose else _live_pose_xytheta()
                 if cur is not None:
                     st["pose"] = {"x": cur[0], "y": cur[1], "theta": cur[2]}
                     if _seed["x"] is not None:
@@ -876,6 +1118,9 @@ class _Handler(BaseHTTPRequestHandler):
             if p == "/api/pose_candidates":
                 return self._json(map_ops.get_pose_candidates_impl())
             if p == "/api/range":
+                if map_ops.active_algo() == "slam_toolbox" and map_ops.checkpoint_restore_status_impl()["preview"]:
+                    return self._json({"bound": {}, "scan": {"pts": [], "frame": "", "stale": True,
+                        "why": "Checkpoint preview only; live pose is not verified. Confirm robot placement to start localization."}})
                 # One request for every bound overlay: the page draws them
                 # together and a second round trip would let them drift apart
                 # on screen. A sensor the deployment has not bound is absent
@@ -918,6 +1163,36 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._editor_post(p)
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
+            if p == "/api/mapping/local_update":
+                if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                    return self._json({"ok": False, "detail": "expected application/json"}, 400)
+                try:
+                    out = map_ops.prepare_local_rebuild_impl(body.get("base_map_id", ""),
+                        body.get("bounds"), polygon=body.get("polygon"))
+                    _log_add("mapping", out["detail"])
+                    return self._json(out, 200 if out.get("ok") else 400)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return self._json({"ok": False, "detail": str(exc)}, 400)
+            if p in {"/api/mapping/start", "/api/checkpoints/create", "/api/checkpoints/restore", "/api/checkpoints/restore/confirm"}:
+                if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                    return self._json({"ok": False, "detail": "expected application/json"}, 400)
+                if p == "/api/mapping/start":
+                    if "preparation_id" in body:
+                        if body.get("base_map_id") or body.get("has_initial_pose"):
+                            out = {"ok": False, "detail": "Do not mix a rebuild preparation with a named map or initial pose."}
+                        else:
+                            out = map_ops.start_local_rebuild_impl(body.get("preparation_id"), body.get("position_confirmed", False))
+                    else:
+                        out = map_ops.start_mapping_impl(body.get("base_map_id", ""), bool(body.get("has_initial_pose", False)),
+                            float(body.get("x", 0.)), float(body.get("y", 0.)), float(body.get("theta", 0.)))
+                elif p == "/api/checkpoints/create":
+                    out = map_ops.checkpoint_impl()
+                elif p == "/api/checkpoints/restore/confirm":
+                    out = map_ops.confirm_checkpoint_restore_impl(body.get("token"), body.get("position_confirmed", False))
+                else:
+                    out = map_ops.restore_checkpoint_impl(body.get("session_id"), body.get("checkpoint_id"))
+                _log_add("mapping", out.get("detail", ""))
+                return self._json(out)
             if p == "/api/save":
                 mid = body.get("map_id", "")
                 out = map_ops.save_map_impl(mid, body.get("note", ""))

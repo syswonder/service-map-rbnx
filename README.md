@@ -309,9 +309,10 @@ service:
 Copy [the parameter template](config/rtabmap_params.template.yaml) into the
 **robot deployment repository** at `config/rtabmap_params.yaml` before building,
 and adjust dimensions for the robot. `params_file` is relative to the deployment
-manifest; inline `rtabmap_params` overrides it. The upstream template is not
-loaded automatically. Deskew requires lidar3d per-point timestamps; omit it for
-2D/RGB-D or clouds without them. With external odometry it uses odom TF.
+manifest; `payload_profile` and inline `rtabmap_params` override it. The
+upstream template is not loaded automatically. Deskew requires lidar3d
+per-point timestamps; omit it for 2D/RGB-D or clouds without them. With
+external odometry it uses odom TF.
 
 For 2D lidar, replace `lidar3d` with `lidar2d` or `scan_converter`. For RGB-D,
 bind both `rgb` and `depth`; set `occupancy_sources: [depth]` or `[lidar, depth]`
@@ -337,6 +338,34 @@ still sets the floor, and the database size is unchanged.
 Set `MAPPING_AUTOTRIM=false` to disable it, `MAPPING_AUTOTRIM_INTERVAL_S` to
 change the period, or `MAPPING_AUTOTRIM_LIB` to point at another build. The
 `.so` is a build artifact and is not committed.
+
+### Payload retention
+
+`payload_profile` selects how much per-node payload RTAB-Map keeps:
+
+| value | effect |
+|---|---|
+| `full` (default) | no overlay; retention comes from `params_file` and `rtabmap_params` |
+| `lean` | sets `Mem/ImageKept`, `Mem/BinDataKept` and `Mem/RawDescriptorsKept` off and caps `Kp/MaxFeatures` at 300; smaller database, lower memory per node and faster mapping |
+
+With `lean`, RTAB-Map still stores the graph, visual words, laser scans and user
+data, but does not write RGB/depth images or raw feature descriptors for a node.
+Because the laser scan is kept, a saved lean map can still rebuild its published
+occupancy grid when reloaded; what is gone is the image/depth payload.
+
+The overlay is applied after `params_file` and before `rtabmap_params`, so a
+single key can be restored per deployment. To continue a lean map incrementally
+with the full image/depth payloads, keep the payload switch and restore
+`Mem/BinDataKept` inline:
+
+```yaml
+      payload_profile: lean
+      rtabmap_params:
+        Mem/BinDataKept: true
+```
+
+`full` does not force the keys back on: remove any lean values copied into
+`params_file`.
 
 ### Map, save and localize
 

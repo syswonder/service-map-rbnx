@@ -249,11 +249,24 @@ def _write_rtabmap_overrides(cfg: dict, resolved: dict[str, str]) -> str:
     raw = cfg.get("rtabmap_params")
     params_file = cfg.get("params_file")
     occupancy_sources = cfg.get("occupancy_sources")
-    if raw is None and not params_file and occupancy_sources is None and not legacy_profile:
+    payload_profile = cfg.get("payload_profile")
+    if (
+        raw is None
+        and not params_file
+        and occupancy_sources is None
+        and not legacy_profile
+        and str(payload_profile or "full").strip().lower() == "full"
+    ):
         return ""
     if legacy_profile and params_file:
         log.warning("config.params_file overrides deprecated rtabmap_profile values")
-    normalized = resolve_rtabmap_overrides(raw, legacy_profile, params_file)
+    log.info(
+        "RTAB-Map payload_profile=%s",
+        str(payload_profile or "full").strip().lower(),
+    )
+    normalized = resolve_rtabmap_overrides(
+        raw, legacy_profile, params_file, payload_profile
+    )
     if occupancy_sources is not None:
         conflicting = {"Grid/Sensor", "Grid/FromDepth"} & normalized.keys()
         if conflicting:

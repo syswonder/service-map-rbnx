@@ -13,7 +13,7 @@
  *
  * Enable by preloading it into the rtabmap process:
  *   LD_PRELOAD=<package>/scripts/libmapping_autotrim.so
- *   AUTOTRIM_ONLY=rtabmap          # only arm the thread in that process
+ *   AUTOTRIM_ONLY=component_conta  # only arm in the 15-character Linux comm name
  *   AUTOTRIM_INTERVAL_S=30         # default 30
  *
  * The constructor deliberately does nothing in python/ros2 launch and only

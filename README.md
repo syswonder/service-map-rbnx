@@ -324,8 +324,9 @@ are slam_toolbox features; RTAB-Map localizes against its own database.
 
 `scripts/build.sh` compiles `scripts/libmapping_autotrim.so` for the target
 (inside the image for docker targets, on the host for jetson-native).
-`start_engine.sh` preloads it into the rtabmap process by default. The
-constructor only arms when `/proc/self/comm` is `rtabmap`, so the
+`start_engine.sh` preloads it into the RTAB-Map component container by default.
+The constructor only arms when the Linux process name is `component_conta`
+(Linux truncates it to 15 characters), so the
 `ros2 launch`/Python children inherit the preload but stay inert; a detached
 thread calls `malloc_trim(0)` every 30 s.
 

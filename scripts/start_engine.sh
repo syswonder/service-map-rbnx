@@ -145,7 +145,7 @@ case "$ALGO" in
         AUTOTRIM_LIB="${MAPPING_AUTOTRIM_LIB:-$ENGINE_DIR/libmapping_autotrim.so}"
         if [ "${MAPPING_AUTOTRIM:-true}" = "true" ] && [ -f "$AUTOTRIM_LIB" ]; then
             export LD_PRELOAD="$AUTOTRIM_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
-            export AUTOTRIM_ONLY=rtabmap
+            export AUTOTRIM_ONLY=component_conta
             export AUTOTRIM_INTERVAL_S="${MAPPING_AUTOTRIM_INTERVAL_S:-30}"
             echo "[start_engine] autotrim: $AUTOTRIM_LIB every ${AUTOTRIM_INTERVAL_S}s"
         fi
@@ -183,7 +183,7 @@ deadline = time.time() + 10
 seen = set()
 while time.time() < deadline:
     try:
-        out = subprocess.check_output(["pgrep", "-af", "rtabmap_slam/rtabmap"], text=True)
+        out = subprocess.check_output(["pgrep", "-af", "component_container"], text=True)
     except subprocess.CalledProcessError:
         time.sleep(0.4); continue
     for ln in out.splitlines():
@@ -204,7 +204,7 @@ while time.time() < deadline:
                 params = argv[i + 1].decode("utf-8", "replace")
                 break
         if params:
-            print(f"[start_engine] >>> rtabmap pid={pid} params-file={params}", flush=True)
+            print(f"[start_engine] >>> component_container pid={pid} params-file={params}", flush=True)
             print(f"[start_engine] >>> ----- begin {params} -----", flush=True)
             try:
                 with open(params) as f:
@@ -214,12 +214,12 @@ while time.time() < deadline:
                 print(f"[start_engine] >>> ERR reading {params}: {e}", flush=True)
             print(f"[start_engine] >>> ----- end {params} -----", flush=True)
         else:
-            print(f"[start_engine] >>> rtabmap pid={pid} has no --params-file in argv", flush=True)
+            print(f"[start_engine] >>> component_container pid={pid} has no --params-file in argv", flush=True)
     if seen:
         break
     time.sleep(0.4)
 else:
-    print("[start_engine] >>> WARN: no rtabmap_slam process found within 10s", flush=True)
+    print("[start_engine] >>> WARN: no component_container process found within 10s", flush=True)
 PYEOF
         ) &
         wait $LAUNCH_PID

@@ -27,11 +27,11 @@ class MappingAutotrimTest(unittest.TestCase):
         self.assertIn('docker run --rm --entrypoint bash', source)
         self.assertIn('bash "$PKG/scripts/build_mapping_autotrim.sh"', source)
 
-    def test_start_engine_preloads_it_only_for_rtabmap(self):
+    def test_start_engine_preloads_it_only_for_component_container(self):
         source = (ROOT / "scripts" / "start_engine.sh").read_text()
         self.assertIn('AUTOTRIM_LIB="${MAPPING_AUTOTRIM_LIB:-', source)
         self.assertIn('export LD_PRELOAD=', source)
-        self.assertIn("export AUTOTRIM_ONLY=rtabmap", source)
+        self.assertIn("export AUTOTRIM_ONLY=component_conta", source)
         self.assertIn('MAPPING_AUTOTRIM:-true', source)
 
     def test_built_library_is_not_committed(self):

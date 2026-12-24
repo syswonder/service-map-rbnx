@@ -4,6 +4,10 @@
 #include "motion_gate.h"
 #include "sparse_chains.h"
 #include <memory>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
+#include <mutex>
 
 namespace mapping_slam {
 // Package-owned admission policy around the installed localization library.
@@ -35,8 +39,69 @@ class LocalizationNode : public slam_toolbox::LocalizationSlamToolbox {
     }
   }
 
+  ~LocalizationNode() override { stopWorker(); }
+
  protected:
+  // A derived class must join before destroying state used by addScan().
+  void stopWorker() {
+    {
+      std::lock_guard<std::mutex> guard(mu_);
+      stopping_ = true;
+      pending_.reset();
+    }
+    ready_.notify_one();
+    if (worker_.joinable()) worker_.join();
+  }
+
+  bool waitForScanIdle(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> guard(mu_);
+    return idle_.wait_for(guard, timeout, [this]{ return !pending_ && !processing_; });
+  }
+
   void laserCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan) override {
+    std::lock_guard<std::mutex> guard(mu_);
+    if (stopping_) return;
+    const auto stamp = rclcpp::Time(scan->header.stamp).nanoseconds();
+    if (stamp <= newest_) return;
+    newest_ = stamp;
+    pending_ = std::move(scan);
+    if (!worker_.joinable()) worker_ = std::thread(&LocalizationNode::run, this);
+    ready_.notify_one();
+  }
+
+ private:
+  using Scan = sensor_msgs::msg::LaserScan::ConstSharedPtr;
+  std::mutex mu_;
+  std::condition_variable ready_;
+  std::condition_variable idle_;
+  bool processing_ = false;
+  bool stopping_ = false;
+  Scan pending_;
+  int64_t newest_ = -1;
+  std::thread worker_;
+
+  void run() {
+    try {
+      while (true) {
+        std::unique_lock<std::mutex> guard(mu_);
+        ready_.wait(guard, [this]{return stopping_ || pending_;});
+        if (stopping_) return;
+        auto scan = std::move(pending_);
+        processing_ = true;
+        guard.unlock();
+        if (!rclcpp::ok()) return;
+        process(scan);
+        guard.lock();
+        processing_ = false;
+        idle_.notify_all();
+      }
+    } catch (const std::exception &e) {
+      RCLCPP_ERROR(get_logger(), "Scan worker failed: %s", e.what());
+      rclcpp::shutdown();
+    }
+  }
+
+  void process(const Scan &scan) {
     karto::Pose2 odometry;
     if (!pose_helper_->getOdomPose(odometry, scan->header.stamp)) {
       RCLCPP_WARN(get_logger(), "Scan has no odometry transform; skipping localization");

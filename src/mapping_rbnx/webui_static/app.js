@@ -805,6 +805,13 @@ function renderCheckpointState(session) {
   if (session?.supported && paneOpen("checkpointpanel") && checkpointKey(session) !== checkpointListKey) {
     loadCheckpoints();
   }
+  const confirmMap = document.getElementById("confirm-live-map");
+  const health = MI?.mapping_health;
+  const blocked = session?.review_blocker || (session?.review_pending && health && health.code !== "pose_review"
+    ? health.title : "");
+  if (confirmMap) confirmMap.disabled = !!blocked;
+  if (confirmMap) confirmMap.hidden = !(session?.supported && session.review_pending &&
+    session.review_token && !MI?.checkpoint_restore?.preview);
   const supported = !!session?.supported;
   for (const id of ["tool-checkpoints", "tab-checkpointpanel", "new-mapping", "checkpoint-status"]) {
     const el = document.getElementById(id);
@@ -823,7 +830,7 @@ function renderCheckpointState(session) {
   }
   if (session.review_pending) {
     document.getElementById("checkpoint-status").textContent = "Mapping continues · " + session.error;
-    document.getElementById("checkpoint-policy").textContent = "Checkpoints paused. Review alignment before saving a named map or restore a trusted checkpoint.";
+    document.getElementById("checkpoint-policy").textContent = blocked ? "Cannot resume: " + blocked : "Checkpoints paused. Verify the robot pose, live scans and map geometry before confirming. If the map is damaged, restore a trusted checkpoint.";
     return;
   }
   const last = session.last_checkpoint;
@@ -853,6 +860,17 @@ async function doNewMapping() {
   if (!(await askConfirm("Start a new mapping session?", "The live graph is replaced. Saved maps and checkpoints are kept.", {danger: true, yes: "New session"}))) return;
   await runExclusive("Starting mapping", "Starting from an empty graph.",
     () => mappingPost("/api/mapping/start", {}));
+}
+
+async function confirmLiveMap() {
+  const session = MI?.mapping_session;
+  if (!session?.review_pending || !session.review_token || session.review_blocker) return;
+  const body = {session_id: session.session_id, token: session.review_token, confirmed: true};
+  if (!(await askConfirm("Continue with the current map?",
+    session.error + ". I verified the robot pose, scan alignment and map geometry. " +
+    "This keeps all graph changes, including any incorrect loop closures. It does not repair the map.",
+    {danger: true, yes: "Confirm current map"}))) return;
+  await mappingPost("/api/mapping/review/confirm", body);
 }
 
 async function doCheckpoint() {

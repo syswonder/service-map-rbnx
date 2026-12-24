@@ -293,12 +293,16 @@ class MappingSession:
     def suspend(self):
         with self.operation_lock, self._lock:
             self._state.update(state="idle", review_pending=False)
+            self._state.pop("review_token", None)
             self._latest_grid = None
             self._request = None
 
     def status(self):
         with self._lock:
-            return {**self._state, "checkpoint_auto_save": self.auto_save and not self._state.get("review_pending", False),
+            review = {}
+            if self._state.get("review_pending"):
+                review["review_blocker"] = self.guard.review_blocker()
+            return {**self._state, **review, "checkpoint_auto_save": self.auto_save and not self._state.get("review_pending", False),
                     "area_threshold_m2": self.area_m2, "min_interval_s": self.min_interval_s}
 
     def observe(self, grid):
@@ -306,6 +310,26 @@ class MappingSession:
             if self._state["state"] in {"mapping", "saving"}:
                 self._latest_grid = grid
                 self._wake.set()
+
+    def resume_review(self, session_id, token):
+        with self.operation_lock, self._lock:
+            state = self._state
+            if (state["state"] != "suspect" or not state.get("review_pending")
+                    or session_id != state["session_id"] or not token or token != state.get("review_token")):
+                return {"ok": False, "detail": "Review changed or expired. Check the current map again."}
+            self.guard.retry_pending()
+            blocker = self.guard.review_blocker()
+            if blocker:
+                return {"ok": False, "detail": blocker}
+            state.update(state="mapping", review_pending=False, error="")
+            state.pop("review_token")
+            # Keep the trusted checkpoint, coverage baseline and live guard reference.
+            # Do not immediately serialize the graph on approval.
+            self._last_saved = time.monotonic()
+            self._wake.set()
+            logging.getLogger(__name__).info("Operator accepted live mapping session %s", session_id)
+            return {"ok": True, "detail": "Mapping review accepted. " + (
+                "Automatic checkpoints resumed." if self.auto_save else "Automatic checkpoints remain disabled.")}
 
     def request(self, reason="manual"):
         with self._lock:
@@ -391,7 +415,9 @@ class MappingSession:
                     review = isinstance(exc.args[0], PoseCorrection)
                     self._state.update(state="suspect", error=str(exc), review_pending=review)
                     self._request = None
+                    self._state.pop("review_token", None)
                     if review:
+                        self._state["review_token"] = uuid.uuid4().hex
                         self.guard.acknowledge_correction()
                         logging.getLogger(__name__).warning(
                             "Mapping continues, checkpoints paused for review: %s", exc)

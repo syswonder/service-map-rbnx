@@ -3,6 +3,8 @@
 #include <slam_toolbox/slam_toolbox_async.hpp>
 #include "motion_gate.h"
 #include <memory>
+#include <algorithm>
+#include <std_msgs/msg/int64_multi_array.hpp>
 
 namespace mapping_slam {
 // The upstream outer filter discards pure turns before Karto can check yaw.
@@ -13,6 +15,7 @@ class MappingNode : public slam_toolbox::AsynchronousSlamToolbox {
 
   void configure() override {
     AsynchronousSlamToolbox::configure();
+    progress_ = create_publisher<Progress>("/slam_toolbox/mapping_progress", rclcpp::SensorDataQoS());
     gate_ = std::make_unique<MotionGate>(AdmissionPolicy{
         get_parameter("minimum_travel_distance").as_double(),
         get_parameter("minimum_travel_heading").as_double(),
@@ -45,13 +48,27 @@ class MappingNode : public slam_toolbox::AsynchronousSlamToolbox {
     }
     const MotionSample sample{rclcpp::Time(scan->header.stamp).nanoseconds(),
         pose.GetX(), pose.GetY(), pose.GetHeading()};
-    if (gate_->admit(sample, first_measurement_, isPaused(toolbox_types::NEW_MEASUREMENTS))) {
+    const bool paused = isPaused(toolbox_types::NEW_MEASUREMENTS);
+    bool below_motion = false;
+    if (gate_->admit(sample, first_measurement_, paused, &below_motion)) {
       first_measurement_ = false;
-      addScan(laser, scan, pose);
+      last_match_ = addScan(laser, scan, pose) ? sample.nanoseconds : 0;
+    } else if (!below_motion) {
+      return;  // Throttling, invalid poses and warm-up do not prove stationarity.
     }
+    // Report scan time and the last successful addScan time (ns). Unequal
+    // positive stamps mean a valid scan passed all checks except motion.
+    Progress msg;
+    const bool usable = !paused && std::any_of(scan->ranges.begin(), scan->ranges.end(),
+        [&](float r) { return std::isfinite(r) && r >= scan->range_min && r <= scan->range_max; });
+    msg.data = {sample.nanoseconds, usable ? last_match_ : 0};
+    progress_->publish(msg);
   }
 
  private:
+  using Progress = std_msgs::msg::Int64MultiArray;
+  rclcpp::Publisher<Progress>::SharedPtr progress_;
+  int64_t last_match_ = 0;
   std::unique_ptr<MotionGate> gate_;
 };
 }  // namespace mapping_slam

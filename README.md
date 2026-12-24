@@ -240,8 +240,13 @@ are not automatically deleted. Budget storage for full graphs and scan data.
 
 When a pose correction exceeds 0.5 m or 15°, `get_mode` reports `mapping`
 with a review reason in `detail`. SLAM continues in a `suspect` session with
-checkpoints paused. Verify scan alignment before saving a new named map.
-Reload it to start a new session, or restore a trusted checkpoint.
+checkpoints paused. Verify the physical pose, scan alignment and map geometry.
+Review requires live lidar, odometry, scan gate, TF and mapping engine feedback.
+A stationary robot can use successive motion-filtered scans with stable odometry TF
+instead of waiting for another pose. Rebuild the native mapper for the
+`/slam_toolbox/mapping_progress` topic. Select **Confirm map and resume checkpoints**
+in the Mapping checkpoints panel to restore the existing checkpoint policy in place.
+Confirmation keeps all graph constraints. Restore a trusted checkpoint if the map is distorted.
 Invalid odometry, nonfinite poses and baseline graph faults still stop mapping.
 Do not reset just to clear an error if the previous map must be retained.
 Checkpoints use background serialization, validation and atomic publication;

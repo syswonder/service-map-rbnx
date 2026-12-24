@@ -888,7 +888,7 @@ def _mapping_health(session=None):
         session = active.status() if active is not None else {}
     health = mapping_health(session, _latest.get("scan_gate"), _latest.get("scan_gate_at", 0.))
     scan = _latest.get("scan")
-    if (health["code"] == "healthy" and _webui_node is not None and scan
+    if (health["code"] in ("healthy", "pose_review") and _webui_node is not None and scan
             and time.time() - session.get("started_at", time.time()) >= 5.
             and _frame_to_map(scan.get("frame", "")) is None):
         return {"level": "warning", "code": "map_tf_unavailable", "title": "Map transform unavailable; scan overlay hidden",
@@ -1182,7 +1182,7 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._json(out, 200 if out.get("ok") else 400)
                 except (OSError, ValueError, RuntimeError) as exc:
                     return self._json({"ok": False, "detail": str(exc)}, 400)
-            if p in {"/api/mapping/start", "/api/checkpoints/create", "/api/checkpoints/restore", "/api/checkpoints/restore/confirm"}:
+            if p in {"/api/mapping/start", "/api/mapping/review/confirm", "/api/checkpoints/create", "/api/checkpoints/restore", "/api/checkpoints/restore/confirm"}:
                 if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                     return self._json({"ok": False, "detail": "expected application/json"}, 400)
                 if p == "/api/mapping/start":
@@ -1194,6 +1194,9 @@ class _Handler(BaseHTTPRequestHandler):
                     else:
                         out = map_ops.start_mapping_impl(body.get("base_map_id", ""), bool(body.get("has_initial_pose", False)),
                             float(body.get("x", 0.)), float(body.get("y", 0.)), float(body.get("theta", 0.)))
+                elif p == "/api/mapping/review/confirm":
+                    out = map_ops.resume_mapping_review_impl(
+                        body.get("session_id"), body.get("token"), body.get("confirmed"))
                 elif p == "/api/checkpoints/create":
                     out = map_ops.checkpoint_impl()
                 elif p == "/api/checkpoints/restore/confirm":

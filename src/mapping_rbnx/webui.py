@@ -625,7 +625,9 @@ def _aligned_scan_evidence(generation, ready_at):
         return [], "No fresh source-timestamped scan in the current localization context.", newest_age is not None and 0 <= newest_age <= TRUST_SCAN_MAX_AGE_S
     newest = max(key[1] for key in fresh)
     rows=[];errors=[]
-    for key,(scan,received_at,age) in sorted(fresh.items(),key=lambda p:p[0][1])[-3:]:
+    # The newest scans may still be ahead of the local TF listener.
+    # Align the bounded batch first, then score the latest three successes.
+    for key,(scan,received_at,age) in sorted(fresh.items(),key=lambda p:p[0][1]):
         if (newest-key[1])/1e9 > TRUST_BATCH_SPAN_S:
             continue
         try:
@@ -641,7 +643,12 @@ def _aligned_scan_evidence(generation, ready_at):
                 correction_age_s=round(correction_age,4)))
         except Exception as exc:
             errors.append(str(exc))
-    return rows, ("Historical scan-time TF unavailable: " + errors[-1]) if errors and not rows else "", False
+    if errors:
+        log.debug("Scan-time TF misses=%d aligned=%d last=%s", len(errors), len(rows), errors[-1])
+    reason = ""
+    if errors and len(rows) < 2:
+        reason = "Historical scan-time TF unavailable: " + errors[-1]
+    return rows[-3:], reason, False
 
 
 def _slam_localization_trust():

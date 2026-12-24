@@ -60,6 +60,11 @@ def mapping_health(session, gate, received_at=0., *, now=None):
     state = session.get('state', '')
     def result(level, code, title, detail='', action='', cause=''):
         return dict(level=level, code=code, title=title, detail=detail, action=action, cause=cause)
+    if state == 'suspect' and session.get('review_pending'):
+        return result('warning', 'pose_review', 'Mapping continues with checkpoints paused',
+                      explain_reason(session['error']),
+                      'Check scan alignment before saving manually. Restore a trusted checkpoint if alignment is wrong.',
+                      cause=session['error'])
     if state == 'suspect':
         return result('error', 'protection_triggered', 'Mapping protection triggered; SLAM stopped',
                       explain_reason(session.get('error') or 'Abnormal odometry or pose correction detected.'),

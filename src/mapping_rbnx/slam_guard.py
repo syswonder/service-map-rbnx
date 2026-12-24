@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 """Conservative mapping guard: require review after a large odom innovation.
 
-A large loop correction may be correct. This guard withdraws mapping rather
-than automatically deciding which hypothesis is right or accepting a bad map.
+A large loop correction may be correct. Pause checkpoints for review while SLAM continues.
 """
 import logging
 import math
@@ -10,6 +9,10 @@ import os
 import time
 from collections import deque
 from .slam_motion import advance
+
+
+class PoseCorrection(str):
+    """Reviewable innovation, distinct from invalid pose or odometry."""
 
 
 class PoseJumpGuard:
@@ -36,7 +39,7 @@ class PoseJumpGuard:
                 "distance_m=%.6f yaw_rad=%.6f",
                 previous[0], stamp, previous[1], previous[2], pose, odom,
                 expected, distance, yaw)
-            return f"mapping correction exceeds review threshold ({distance:.2f} m, {math.degrees(yaw):.1f} deg)"
+            return PoseCorrection(f"mapping correction exceeds review threshold ({distance:.2f} m, {math.degrees(yaw):.1f} deg)")
         return None
 
 
@@ -102,6 +105,10 @@ class RuntimeGuard:
         self.odom_fault = None
         self.subscription = node.create_subscription(PoseWithCovarianceStamped, "/pose", self.observe, 100)
         # Run in the ROS executor, independently of checkpoint serialization.
+        self.truth = deque(maxlen=2048)
+        if ops._use_sim_time:
+            self.truth_subscription = node.create_subscription(
+                Odometry, "/webots/ground_truth/odom", self.observe_truth, qos_profile_sensor_data)
         self.retry_timer = node.create_timer(.05, self.retry_pending)
         self.scan_subscription = node.create_subscription(LaserScan, ops._scan_topic,
             lambda msg: setattr(self,"latest_scan",msg), qos_profile_sensor_data)
@@ -112,6 +119,20 @@ class RuntimeGuard:
     def new_odom_guard():
         return OdomJumpGuard(float(os.environ.get("MAPPING_MAX_ODOM_SPEED_MPS","2")),
                              float(os.environ.get("MAPPING_MAX_ODOM_YAW_RATE","3")))
+
+    def observe_truth(self, msg):
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
+        with self.session._lock:
+            self.truth.append((stamp, (p.x, p.y, yaw)))
+
+    def _nearest_truth(self, stamp):
+        # Diagnostics only. Never substitute a stale pose or feed truth into SLAM.
+        sample = min(getattr(self, "truth", ()), key=lambda x: abs(x[0]-stamp), default=None)
+        if sample and abs(sample[0]-stamp) <= 100_000_000:
+            return sample
+        return None
 
     def observe_odom(self,msg):
         with self.session._lock:
@@ -140,7 +161,7 @@ class RuntimeGuard:
         # All monitor state is protected by the short session state lock.
         # Never take operation_lock here: the writer holds it during disk I/O.
         state = self.session._state
-        if state["state"] not in {"mapping", "saving"}:
+        if state["state"] not in {"mapping", "saving"} and not state.get("review_pending"):
             return False
         if self.session_id != state["session_id"]:
             self.session_id = state["session_id"]
@@ -199,10 +220,24 @@ class RuntimeGuard:
                 logging.getLogger(__name__).warning(
                     "SLAM guard observation gap %.3fs state=%s; checking against last valid pose",
                     (stamp - previous[0])*1e-9, self.session._state["state"])
+            if previous and self._awaiting_fresh_tf:
+                logging.getLogger(__name__).warning("Guard resumed after dropped TF at stamp=%s", stamp)
             self._awaiting_fresh_tf = False
             self.pose_fault = self.guard.update(stamp, pose, odom)
+            if isinstance(self.pose_fault, PoseCorrection):
+                logging.getLogger(__name__).warning(
+                    "SLAM correction stamp=%s dt_s=%.6f state=%s queue_age_s=%.6f "
+                    "pending=%d prev_truth=%s truth=%s",
+                    stamp, (stamp-previous[0])*1e-9, self.session._state["state"],
+                    time.monotonic()-received, len(self.pending),
+                    self._nearest_truth(previous[0]), self._nearest_truth(stamp))
             if self.pose_fault:
                 self.session._wake.set()
+
+    def acknowledge_correction(self):
+        # Called under the session lock after the worker rejects the snapshot.
+        if isinstance(self.pose_fault, PoseCorrection):
+            self.pose_fault = None
 
     def retry_pending(self):
         with self.session._lock:

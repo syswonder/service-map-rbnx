@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -57,6 +58,74 @@ class GuardDuringSave(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(self.session.status()['state'], expected)
 
+    def test_webots_correction_without_save_then_hard_fault(self):
+        from mapping_rbnx import map_ops
+        from mapping_rbnx.mapping_health import mapping_health
+        self.finish("mapping")
+        self.session.auto_save = False
+        self.session.begin()
+        stopped = threading.Event()
+        self.session.on_suspect = lambda reason: stopped.set()
+        self.g.truth = deque(maxlen=2048)
+        with self.assertLogs("mapping_rbnx.slam_guard", level="WARNING") as logs:
+            for i, x in enumerate((0., .62), 1):
+                stamp = i*100_000_000
+                self.odom[stamp] = (0., 0., 0.)
+                self.g.observe_truth(message(stamp, (0., 0., 0.)))
+                self.g.observe(message(stamp, (x, 0., math.radians(i-1))))
+        self.assertIn("prev_truth=(100000000", " ".join(logs.output))
+        self.assertIsNone(self.g._nearest_truth(400_000_000))
+        deadline = time.monotonic()+2
+        while self.session.status()["state"] == "mapping" and time.monotonic() < deadline:
+            time.sleep(.01)
+        status = self.session.status()
+        self.assertTrue(status["review_pending"])
+        self.assertFalse(stopped.is_set())
+        self.assertFalse(self.session.request()["ok"])
+        self.assertIsNone(status["last_checkpoint"])
+        self.assertEqual(mapping_health(status, None, 0., now=100.)["code"], "pose_review")
+        with patch.object(map_ops, "_SLAM_SESSION", self.session), patch.object(
+                map_ops, "active_algo", return_value="slam_toolbox"), patch.object(
+                map_ops.lifecycle, "current", return_value={"mode": "mapping"}):
+            mode = map_ops.get_mode_impl()
+            def capture(directory):
+                fake_capture(Path(directory))
+                return {"engine_parameters": {"resolution": .05}}
+
+            with tempfile.TemporaryDirectory() as maps, patch.object(
+                    map_ops, "MAPS_DIR", maps), patch.object(
+                    map_ops, "_slam_session", return_value=self.session), patch.object(
+                    self.session, "capture", side_effect=capture), patch.object(
+                    map_ops, "_mark_finalized"):
+                result = map_ops.save_map_impl("reviewed")
+                self.assertTrue(result["ok"], result)
+                self.assertTrue((Path(maps)/"reviewed"/"posegraph.posegraph").is_file())
+                self.assertTrue(self.session.status()["review_pending"])
+        self.assertEqual(mode["mode"], "mapping")
+        self.assertIn("0.62 m", mode["detail"])
+        self.odom[300_000_000] = (0., 0., 0.)
+        self.g.observe(message(300_000_000, (.62, 0., 0.)))
+        self.session.check_health()
+        self.assertEqual(self.g.guard.previous[0], 300_000_000)
+        self.g.observe_odom(message(300_000_000, (0., 0., 0.)))
+        self.g.observe_odom(message(400_000_000, (3., 0., 0.)))
+        self.assertTrue(stopped.wait(2))
+        self.assertFalse(self.session.status()["review_pending"])
+
+    def test_missing_intermediate_tf_accumulates_small_corrections(self):
+        # Same trajectory, with only the middle odom transform unavailable.
+        for missing in (False, True):
+            self.g.session_id = None
+            self.odom.clear()
+            for i in range(3):
+                stamp = (i+1)*300_000_000
+                if not missing or i != 1:
+                    self.odom[stamp] = (0., 0., 0.)
+                with patch("mapping_rbnx.slam_guard.time.monotonic", return_value=i*1.1):
+                    self.g.observe(message(stamp, (.31*i, 0., 0.)))
+            self.assertEqual(bool(self.g.pose_fault), missing)
+        self.finish("suspect")
+
     def test_gradual_correction(self):
         # Rounded incident endpoints. Original intermediate samples were not recorded.
         cases = [
@@ -86,7 +155,9 @@ class GuardDuringSave(unittest.TestCase):
         self.assertIn('review', self.g.pose_fault)
         self.finish('suspect')
         self.assertEqual(self.session.store.list(), [])
+        self.assertFalse(self.session.status()["checkpoint_auto_save"])
         self.session.begin()
+        self.assertTrue(self.session.status()["checkpoint_auto_save"])
         self.assertIsNone(self.g())
 
     def test_delayed_tf_preserves_order_and_intermediate_jump(self):

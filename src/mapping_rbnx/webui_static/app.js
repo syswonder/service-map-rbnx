@@ -821,6 +821,11 @@ function renderCheckpointState(session) {
       : "Mapping resumes after localization verification. " + manualPolicy;
     return;
   }
+  if (session.review_pending) {
+    document.getElementById("checkpoint-status").textContent = "Mapping continues · " + session.error;
+    document.getElementById("checkpoint-policy").textContent = "Checkpoints paused. Review alignment before saving a named map or restore a trusted checkpoint.";
+    return;
+  }
   const last = session.last_checkpoint;
   const text = session.error ? "Checkpoint error: " + session.error
     : session.state === "saving" ? "Saving checkpoint · mapping continues"

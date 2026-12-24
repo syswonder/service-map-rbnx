@@ -238,8 +238,16 @@ are not automatically deleted. Budget storage for full graphs and scan data.
 4. Complete candidate selection and live verification. Successful recovery starts a new mapping session from the checkpoint; the source checkpoint remains intact.
 5. Rescan as needed, then save under a new map ID.
 
-A `suspect` session means the motion/pose/graph guards detected a large anomaly
-and stopped mapping. Inspect the cause and recover a known-good checkpoint.
+When a pose correction exceeds 0.5 m or 15°, `get_mode` reports `mapping`
+with a review reason in `detail`. SLAM continues in a `suspect` session with
+checkpoints paused. Verify the physical pose, scan alignment and map geometry.
+Review requires live lidar, odometry, scan gate, TF and mapping engine feedback.
+A stationary robot can use successive motion-filtered scans with stable odometry TF
+instead of waiting for another pose. Rebuild the native mapper for the
+`/slam_toolbox/mapping_progress` topic. Select **Confirm map and resume checkpoints**
+in the Mapping checkpoints panel to restore the existing checkpoint policy in place.
+Confirmation keeps all graph constraints. Restore a trusted checkpoint if the map is distorted.
+Invalid odometry, nonfinite poses and baseline graph faults still stop mapping.
 Do not reset just to clear an error if the previous map must be retained.
 Checkpoints use background serialization, validation and atomic publication;
 serialization still locks the native graph and its cost grows with graph size.
@@ -440,7 +448,7 @@ surface; [config.spec](config.spec) is the full deployment configuration referen
 | Map visible but robot not ready | Inspect localization status and fresh scans. Checkpoint/region previews and request acceptance do not establish position. |
 | Continuation starts an empty map | Use `mapping_base_map_id` or **Continue mapping**; `map_id` alone is ignored in mapping mode. |
 | No checkpoints listed after restart/load | Try **All history** and confirm the persistent checkpoint directory. Current-session scope intentionally excludes unrelated sessions. |
-| Mapping stopped as suspect | Inspect odometry, scan alignment and graph deformation; restore a verified earlier checkpoint. |
+| Mapping marked suspect | Inspect odometry, scan alignment and graph deformation; restore a verified earlier checkpoint. |
 | Region initialization refused | Start outside the selection on retained **free, known** cells in the cleared preview; use an unedited graph source and reprepare expired selections. |
 | Rebuilt map refuses to save | Inspect connectivity/finalization detail; rescan connections before saving again. Keep the source and checkpoints. |
 | Edited obstacles do not affect Navigation | Use saved-map localization; rebind occupancy capability or update hardcoded `/map` overrides to the navigation grid. RTAB-Map edits are export-only. |

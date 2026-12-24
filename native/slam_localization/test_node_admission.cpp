@@ -5,10 +5,14 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 template<class Base> class AdmissionProbe : public Base {
  public:
   explicit AdmissionProbe(rclcpp::NodeOptions options) : Base(options) {}
+  ~AdmissionProbe() override {
+    if constexpr (std::is_same_v<Base, mapping_slam::LocalizationNode>) this->stopWorker();
+  }
   int admitted = 0;
   void feed(int step, double x, double yaw) {
     auto scan = std::make_shared<sensor_msgs::msg::LaserScan>();
@@ -26,6 +30,11 @@ template<class Base> class AdmissionProbe : public Base {
     tf.transform.translation.x = 0.; tf.transform.rotation.z = 0.; tf.transform.rotation.w = 1.;
     this->tf_->setTransform(tf, "test", true);
     this->laserCallback(scan);
+    if constexpr (std::is_same_v<Base, mapping_slam::LocalizationNode>) {
+      if (!this->waitForScanIdle(std::chrono::seconds(3))) {
+        throw std::runtime_error("localization worker did not finish the scan");
+      }
+    }
   }
  protected:
   slam_toolbox::LocalizedRangeScan *addScan(slam_toolbox::LaserRangeFinder *,

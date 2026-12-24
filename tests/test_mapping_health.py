@@ -24,6 +24,16 @@ class MappingHealthTests(unittest.TestCase):
         self.assertIn('0.75 m', h['detail'])
         self.assertIn('not resume automatically', h['action'])
 
+    def test_review_never_masks_scan_loss(self):
+        s = dict(state="suspect", review_pending=True, error="jump", started_at=0.)
+        self.assertEqual(self.health(s)["code"], "pose_review")
+        self.gate["last_input_at"] = 0.
+        self.assertEqual(self.health(s)["code"], "scan_missing")
+        self.assertEqual(self.health(s, received_at=0.)["code"], "status_unavailable")
+        self.gate["last_input_at"] = 99.
+        s.update(review_blocker="Missing odometry")
+        self.assertIn("odometry", self.health(s)["detail"])
+
     def test_height_rejections_explain_frozen_mapping_and_counter(self):
         self.gate.update(last_forwarded_at=0., last_rejection='laser height changed 0.326 m',
                          dropped_nonplanar_scans=719)

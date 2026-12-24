@@ -1,6 +1,6 @@
-# SLAM Toolbox localization and saved-graph compatibility
+# SLAM Toolbox mapping, localization and saved-graph compatibility
 
-SLAM Toolbox 2.6.10's localization callback calls `shouldProcessScan`, whose
+SLAM Toolbox 2.6.10's asynchronous mapping and localization callbacks call `shouldProcessScan`, whose
 outer motion gate checks translation but not heading. With insufficient
 translation, a turn can be discarded before scan matching. This is independent
 of robot model or drive type.
@@ -12,11 +12,14 @@ normalized heading change. The configured ROS parameters `minimum_travel_distanc
 the degree-returning Karto heading getter in 2.6.10. Time interval, throttle, pause, first scan/reset and
 five-callback warm-up behavior remain. Gate state belongs to each node.
 
-Candidate discovery, matching scores/search, optimization, map loading, ROS
+Initial linked candidate discovery, matching scores/search, optimization, map loading, ROS
 interfaces, subscription QoS and map redraw frequency stay upstream. The
 historical-chain assembly also handles sparse per-sensor StateIds as described
 below.
-Mapping executables and RTAB-Map are not replaced. Admitting a turn does not
+The mapping launch uses `map_slam_mapping_node`, a subclass of the installed
+asynchronous mapper that applies the same MotionGate before upstream addScan.
+It keeps the upstream mapping services and the saved-graph and regional preload
+policies. RTAB-Map is unchanged. Admitting a turn does not
 guarantee a correct match or absolute localization accuracy.
 
 ## Saved graphs after scan retirement
@@ -40,13 +43,27 @@ SLAM process. Fresh mapping loads no adapter. Pending regional rebuilds keep
 their existing region-specific adapter, whose traversal already uses actual
 index keys. Python scan/TF adapters and RTAB-Map receive no new preload.
 
+## Online recovery of disconnected saved scans
+
+The localization node snapshots the highest saved StateId per sensor after
+loading its pose graph. New scans must receive higher IDs. During synchronous
+Karto matching, a missing historical link permits a spatial search through
+that sensor's saved vertices in StateId order. Each recovered chain needs a
+normal-radius anchor and the configured minimum size. The support radius is
+at least 2.5 m. A successful recovery permits six further attempts while
+links exist but remain insufficient. An adequate saved chain clears this
+allowance. Recovery is linear in the number of saved vertices on fallback.
+Continued mapping and calls outside the localization scope retain the
+original traversal. Reload through loadPoseGraphByParams or start a new node
+when changing maps. Live graph replacement during matching is unsupported.
+
 ## Build and use
 
 With the deployment's ROS environment sourced:
 
 ```sh
 bash scripts/build_slam_graph_tool.sh
-ctest --test-dir rbnx-build/slam-graph-tool -R localization_ --output-on-failure
+ctest --test-dir rbnx-build/slam-graph-tool -R 'localization_|mapping_turn_' --output-on-failure
 ```
 
 The normal package Docker build and native build (when slam_toolbox is present)
@@ -67,7 +84,8 @@ Pure C++ checks cover rotation, translation, angle wrapping, pause, throttle,
 minimum interval, reset, invalid poses and independent node state.
 Integration checks call the installed upstream callback and the fixed
 callback with identical synthetic TF/scans: upstream skips pure rotation,
-while the fixed callback admits it; a second heading threshold checks that ROS configuration is honored. Matching is intercepted at `addScan`;
+while the fixed callback admits it; a second heading threshold checks that ROS configuration is honored. Mapping tests count actual Karto vertices with ray-cast room scans.
+Localization tests intercept matching at `addScan`;
 these tests prove admission behavior, not scan-matching accuracy. Synthetic
 two-sensor maps additionally pass through empty-scan retirement and independent
 cold loading. Tests cover dense-map equivalence, sparse-map reference coverage,

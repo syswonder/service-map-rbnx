@@ -32,6 +32,16 @@ async function reply(generation, scope = "current") {
   session.state = "saving";
   poll();
   assert.equal(pending.length, 0);
+  Object.assign(session, {review_pending: true, review_token: "event", review_blocker: "Odometry stale"});
+  poll();
+  assert(elements["confirm-live-map"].disabled);
+  assert(elements["checkpoint-policy"].textContent.includes("Odometry stale"));
+  session.review_blocker = "";
+  poll();
+  assert(!elements["confirm-live-map"].disabled);
+  session.review_pending = false;
+  poll();
+  assert(elements["confirm-live-map"].hidden);
   session.last_checkpoint = {checkpoint_id: "1", created_at: 10};
   poll();
   for (let i = 0; i < 20; i++) poll();

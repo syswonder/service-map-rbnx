@@ -60,12 +60,13 @@ def mapping_health(session, gate, received_at=0., *, now=None):
     state = session.get('state', '')
     def result(level, code, title, detail='', action='', cause=''):
         return dict(level=level, code=code, title=title, detail=detail, action=action, cause=cause)
-    if state == 'suspect':
+    review = state == 'suspect' and session.get('review_pending')
+    if state == 'suspect' and not review:
         return result('error', 'protection_triggered', 'Mapping protection triggered; SLAM stopped',
                       explain_reason(session.get('error') or 'Abnormal odometry or pose correction detected.'),
                       'This protection does not control the chassis. Review the cause before starting a new session or restoring a checkpoint. Mapping will not resume automatically.',
                       cause=session.get('error', ''))
-    if state not in ('mapping', 'saving'):
+    if not review and state not in ('mapping', 'saving'):
         return result('ok', 'inactive', '')
     age = now - session.get('started_at', now)
     if not gate or now - received_at > 5.:
@@ -92,6 +93,15 @@ def mapping_health(session, gate, received_at=0., *, now=None):
                       f'{explain_reason(reason)} {counts}',
                       'This warning clears when valid scans resume. Saving checkpoints alone does not mean the map is still updating.',
                       cause='height' if 'height' in reason else 'tilt' if 'tilt' in reason else 'tf' if 'TF' in reason else 'other')
+    if review:
+        if session.get('review_blocker'):
+            return result('warning', 'review_blocked', 'Cannot resume checkpoints',
+                          session['review_blocker'], 'Keep the map under review until live data recovers.',
+                          cause=session['review_blocker'])
+        return result('warning', 'pose_review', 'Mapping continues with checkpoints paused',
+                      explain_reason(session['error']),
+                      'Check pose, scan alignment and map geometry. Confirm in Mapping checkpoints only if all are correct.',
+                      cause=session['error'])
     if session.get('error'):
         return result('warning', 'checkpoint_error', 'Checkpoint save failed', session['error'],
                       'Mapping may still be continuing. Wait for a successful checkpoint before considering progress saved.', cause=session['error'])

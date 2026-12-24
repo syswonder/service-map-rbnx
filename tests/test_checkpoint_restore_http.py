@@ -32,6 +32,20 @@ class CheckpointRestoreHttpTests(unittest.TestCase):
 
     def restore(self):return self.post('/api/checkpoints/restore',{'session_id':'a'*32,'checkpoint_id':'b'*32})
 
+    def test_live_review_requires_explicit_confirmation_and_mapping(self):
+        path = "/api/mapping/review/confirm"
+        body = dict(session_id="session", token="event", confirmed=True)
+        self.assertFalse(self.post(path, body)["ok"])
+        self.f.live["mode"] = "mapping"
+        self.assertFalse(self.post(path, dict(body, confirmed="true"))["ok"])
+        self.f.session.resume_review.assert_not_called()
+        before = dict(self.f.live)
+        self.f.session.resume_review.return_value = {"ok": True, "detail": "accepted"}
+        self.assertTrue(self.post(path, body)["ok"])
+        self.f.session.resume_review.assert_called_once_with("session", "event")
+        self.assertEqual(before, self.f.live)
+        self.f.ops.stop_engine.assert_not_called()
+
     def test_restore_shows_checkpoint_grid_without_old_pose_or_live_scan_overlay(self):
         self.assertTrue(self.restore()['ok'])
         for _ in range(2):

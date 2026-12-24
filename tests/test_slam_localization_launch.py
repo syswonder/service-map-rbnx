@@ -94,7 +94,13 @@ class SavedGraphMappingLaunchTests(unittest.TestCase):
                              {"LD_PRELOAD": str(library) + ":/other/library.so"})
             self.assertEqual(os.environ["LD_PRELOAD"], "/other/library.so")
 
+    def test_missing_mapping_node_requires_build(self):
+        with self.assertRaisesRegex(RuntimeError, "build_slam_graph_tool"):
+            self.mapping.mapping_executable()
+
     def test_only_slam_node_receives_adapter(self):
+        binary = self.library("map_slam_mapping_node")
+        binary.chmod(0o755)
         library = self.library("libslam_sparse_chains.so")
         values = dict(scan_topic="/scan", map_cloud_topic="/robonix/map/cloud", base_frame="base_link", odom_frame="odom",
                       map_frame="map", use_sim_time="false", map_mode="mapping",
@@ -113,6 +119,8 @@ class SavedGraphMappingLaunchTests(unittest.TestCase):
             actions = self.mapping._launch_setup(None)
         nodes = [a for a in actions if a["kind"] == "node"]
         self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0]["executable"], str(binary))
+        self.assertEqual(nodes[0]["parameters"][0]["minimum_travel_heading"], .1)
         self.assertEqual(nodes[0]["additional_env"], {"LD_PRELOAD": str(library)})
         for helper in (a for a in actions if a["kind"] == "process"):
             self.assertNotIn("additional_env", helper)

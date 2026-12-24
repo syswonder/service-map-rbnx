@@ -17,7 +17,9 @@ int main() {
     for (int i = 1; i <= 4; ++i) {
       require(!gate.admit({100 * i, 0., 0., 0.}, false, false), "stationary scan");
     }
-    require(!gate.admit({500, 0., 0., .4 * turn_threshold}, false, false), "small turn");
+    bool below = false;
+    require(!gate.admit({500, 0., 0., .4 * turn_threshold}, false, false, &below) && below, "small turn");
+    require(!gate.admit({510, 0., 0., 0.}, false, true, &below) && !below, "paused is not stationary");
     require(gate.admit({600, 0., 0., 1.1 * turn_threshold}, false, false), "cumulative turn");
     require(!gate.admit({650, 1., 0., 3. * turn_threshold}, false, false), "time limit");
     require(!gate.admit({800, 1., 0., 3. * turn_threshold}, false, true), "pause");

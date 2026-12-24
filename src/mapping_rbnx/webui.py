@@ -427,7 +427,9 @@ def _subscribe_range_sensors(node) -> None:
             # subscriptions do -- see _ensure_subscriptions. Created here, not
             # lazily on the first lookup, or they are never serviced and every
             # transform lookup fails forever.
-            tf2_ros.TransformListener(_tf_buffer, node, spin_thread=False)
+            # Bound callback backlog for high-rate odometry. This only limits
+            # queued dynamic messages, not tf2 history or latched static TF.
+            tf2_ros.TransformListener(_tf_buffer, node, spin_thread=False, qos=20)
         except Exception as e:  # noqa: BLE001
             log.warning("webui overlay: tf2 unavailable, no range overlay: %s", e)
             _tf_buffer = None
@@ -623,7 +625,9 @@ def _aligned_scan_evidence(generation, ready_at):
         return [], "No fresh source-timestamped scan in the current localization context.", newest_age is not None and 0 <= newest_age <= TRUST_SCAN_MAX_AGE_S
     newest = max(key[1] for key in fresh)
     rows=[];errors=[]
-    for key,(scan,received_at,age) in sorted(fresh.items(),key=lambda p:p[0][1])[-3:]:
+    # The newest scans may still be ahead of the local TF listener.
+    # Align the bounded batch first, then score the latest three successes.
+    for key,(scan,received_at,age) in sorted(fresh.items(),key=lambda p:p[0][1]):
         if (newest-key[1])/1e9 > TRUST_BATCH_SPAN_S:
             continue
         try:
@@ -639,7 +643,12 @@ def _aligned_scan_evidence(generation, ready_at):
                 correction_age_s=round(correction_age,4)))
         except Exception as exc:
             errors.append(str(exc))
-    return rows, ("Historical scan-time TF unavailable: " + errors[-1]) if errors and not rows else "", False
+    if errors:
+        log.debug("Scan-time TF misses=%d aligned=%d last=%s", len(errors), len(rows), errors[-1])
+    reason = ""
+    if errors and len(rows) < 2:
+        reason = "Historical scan-time TF unavailable: " + errors[-1]
+    return rows[-3:], reason, False
 
 
 def _slam_localization_trust():
@@ -879,7 +888,7 @@ def _mapping_health(session=None):
         session = active.status() if active is not None else {}
     health = mapping_health(session, _latest.get("scan_gate"), _latest.get("scan_gate_at", 0.))
     scan = _latest.get("scan")
-    if (health["code"] == "healthy" and _webui_node is not None and scan
+    if (health["code"] in ("healthy", "pose_review") and _webui_node is not None and scan
             and time.time() - session.get("started_at", time.time()) >= 5.
             and _frame_to_map(scan.get("frame", "")) is None):
         return {"level": "warning", "code": "map_tf_unavailable", "title": "Map transform unavailable; scan overlay hidden",
@@ -1173,7 +1182,7 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._json(out, 200 if out.get("ok") else 400)
                 except (OSError, ValueError, RuntimeError) as exc:
                     return self._json({"ok": False, "detail": str(exc)}, 400)
-            if p in {"/api/mapping/start", "/api/checkpoints/create", "/api/checkpoints/restore", "/api/checkpoints/restore/confirm"}:
+            if p in {"/api/mapping/start", "/api/mapping/review/confirm", "/api/checkpoints/create", "/api/checkpoints/restore", "/api/checkpoints/restore/confirm"}:
                 if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                     return self._json({"ok": False, "detail": "expected application/json"}, 400)
                 if p == "/api/mapping/start":
@@ -1185,6 +1194,9 @@ class _Handler(BaseHTTPRequestHandler):
                     else:
                         out = map_ops.start_mapping_impl(body.get("base_map_id", ""), bool(body.get("has_initial_pose", False)),
                             float(body.get("x", 0.)), float(body.get("y", 0.)), float(body.get("theta", 0.)))
+                elif p == "/api/mapping/review/confirm":
+                    out = map_ops.resume_mapping_review_impl(
+                        body.get("session_id"), body.get("token"), body.get("confirmed"))
                 elif p == "/api/checkpoints/create":
                     out = map_ops.checkpoint_impl()
                 elif p == "/api/checkpoints/restore/confirm":

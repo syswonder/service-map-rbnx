@@ -21,6 +21,8 @@ import threading
 import time
 import uuid
 
+from .slam_guard import PoseCorrection
+
 GRAPH_FILES = ("posegraph.posegraph", "posegraph.data")
 
 
@@ -290,13 +292,17 @@ class MappingSession:
 
     def suspend(self):
         with self.operation_lock, self._lock:
-            self._state["state"] = "idle"
+            self._state.update(state="idle", review_pending=False)
+            self._state.pop("review_token", None)
             self._latest_grid = None
             self._request = None
 
     def status(self):
         with self._lock:
-            return {**self._state, "checkpoint_auto_save": self.auto_save,
+            review = {}
+            if self._state.get("review_pending"):
+                review["review_blocker"] = self.guard.review_blocker()
+            return {**self._state, **review, "checkpoint_auto_save": self.auto_save and not self._state.get("review_pending", False),
                     "area_threshold_m2": self.area_m2, "min_interval_s": self.min_interval_s}
 
     def observe(self, grid):
@@ -305,8 +311,30 @@ class MappingSession:
                 self._latest_grid = grid
                 self._wake.set()
 
+    def resume_review(self, session_id, token):
+        with self.operation_lock, self._lock:
+            state = self._state
+            if (state["state"] != "suspect" or not state.get("review_pending")
+                    or session_id != state["session_id"] or not token or token != state.get("review_token")):
+                return {"ok": False, "detail": "Review changed or expired. Check the current map again."}
+            self.guard.retry_pending()
+            blocker = self.guard.review_blocker()
+            if blocker:
+                return {"ok": False, "detail": blocker}
+            state.update(state="mapping", review_pending=False, error="")
+            state.pop("review_token")
+            # Keep the trusted checkpoint, coverage baseline and live guard reference.
+            # Do not immediately serialize the graph on approval.
+            self._last_saved = time.monotonic()
+            self._wake.set()
+            logging.getLogger(__name__).info("Operator accepted live mapping session %s", session_id)
+            return {"ok": True, "detail": "Mapping review accepted. " + (
+                "Automatic checkpoints resumed." if self.auto_save else "Automatic checkpoints remain disabled.")}
+
     def request(self, reason="manual"):
         with self._lock:
+            if self._state.get("review_pending"):
+                return {"ok": False, "detail": "Checkpoints paused for review. Inspect alignment before saving a named map."}
             if reason == "session_start" and not self.auto_save:
                 return {"ok": False, "detail": "automatic checkpoints disabled"}
             if self._state["state"] != "mapping" or self._request:
@@ -335,13 +363,15 @@ class MappingSession:
             try:
                 with self.operation_lock:
                     with self._lock:
-                        if self._state["state"] != "mapping":
+                        if self._state["state"] != "mapping" and not self._state.get("review_pending"):
                             continue
                         session_id = self._state["session_id"]
                         if self.guard:
                             reason = self.guard()
                             if reason:
                                 raise MappingDiverged(reason)
+                        if self._state.get("review_pending"):
+                            continue
                         grid, self._latest_grid = self._latest_grid, None
                     # operation_lock keeps the session stable. Let pose callbacks
                     # acquire the state lock while projecting large grids.
@@ -380,9 +410,18 @@ class MappingSession:
                     fsync_dir(self.store.root/session_id)
             except MappingDiverged as exc:
                 with self.operation_lock, self._lock:
-                    if self._state["session_id"] != session_id:
+                    if self._state["session_id"] != session_id or self._state["state"] == "idle":
                         continue
-                    self._state.update(state="suspect", error=str(exc))
+                    review = isinstance(exc.args[0], PoseCorrection)
+                    self._state.update(state="suspect", error=str(exc), review_pending=review)
+                    self._request = None
+                    self._state.pop("review_token", None)
+                    if review:
+                        self._state["review_token"] = uuid.uuid4().hex
+                        self.guard.acknowledge_correction()
+                        logging.getLogger(__name__).warning(
+                            "Mapping continues, checkpoints paused for review: %s", exc)
+                        continue
                     if self.on_suspect:
                         self.on_suspect(str(exc))
             except Exception as exc:

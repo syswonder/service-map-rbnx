@@ -71,6 +71,25 @@ target_link_libraries(slam_saved_graph_matching ${KARTO_LIBRARY} ${Boost_LIBRARI
 # Localization links this definition directly; saved-map mapping loads the same
 # implementation into its SLAM process without changing system libraries.
 set(SPARSE_CHAIN_SYMBOL "_ZN5karto11MapperGraph14FindNearChainsEPNS_18LocalizedRangeScanE")
+find_library(ASYNC_LIBRARY async_slam_toolbox HINTS "${ROS_PREFIX}/lib" REQUIRED)
+function(add_mapping_target target source)
+  add_executable(${target} "${LOCALIZATION_SOURCE}/${source}")
+  target_compile_features(${target} PRIVATE cxx_std_17)
+  target_include_directories(${target} PRIVATE ${EIGEN3_INCLUDE_DIRS})
+  ament_target_dependencies(${target} slam_toolbox)
+  target_link_libraries(${target} ${ASYNC_LIBRARY} ${COMMON_LIBRARY} ${KARTO_LIBRARY} ${Boost_LIBRARIES} tbb)
+endfunction()
+add_mapping_target(map_slam_mapping_node mapping_main.cpp)
+if(BUILD_TESTING)
+  add_mapping_target(test_mapping_turn test_mapping_turn.cpp)
+  foreach(variant upstream fixed fixed_small)
+    add_test(NAME mapping_turn_${variant} COMMAND test_mapping_turn ${variant})
+    set_tests_properties(mapping_turn_${variant} PROPERTIES
+      ENVIRONMENT "ROS_DOMAIN_ID=187;ROS_LOCALHOST_ONLY=1;RMW_IMPLEMENTATION=rmw_fastrtps_cpp;ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/mapping-heading-tests"
+      TIMEOUT 30 RUN_SERIAL TRUE)
+  endforeach()
+endif()
+
 add_executable(map_slam_localization_node "${LOCALIZATION_SOURCE}/main.cpp" $<TARGET_OBJECTS:slam_sparse_chains>)
 target_link_options(map_slam_localization_node PRIVATE "-Wl,--export-dynamic-symbol=${SPARSE_CHAIN_SYMBOL}")
 target_compile_features(map_slam_localization_node PRIVATE cxx_std_17)
@@ -109,4 +128,14 @@ if(BUILD_TESTING)
   set_tests_properties(localization_saved_chains_upstream PROPERTIES ENVIRONMENT "LD_PRELOAD=")
   set_tests_properties(localization_saved_chains_fixed PROPERTIES
     ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:slam_saved_graph_matching>")
+endif()
+
+if(BUILD_TESTING)
+  add_executable(test_online_recovery "${LOCALIZATION_SOURCE}/test_online_recovery.cpp" $<TARGET_OBJECTS:slam_sparse_chains>)
+  target_compile_features(test_online_recovery PRIVATE cxx_std_17)
+  target_include_directories(test_online_recovery PRIVATE ${EIGEN3_INCLUDE_DIRS})
+  ament_target_dependencies(test_online_recovery slam_toolbox)
+  target_link_options(test_online_recovery PRIVATE "-Wl,--export-dynamic-symbol=${SPARSE_CHAIN_SYMBOL}")
+  target_link_libraries(test_online_recovery ${KARTO_LIBRARY} ${Boost_LIBRARIES} tbb dl)
+  add_test(NAME localization_online_recovery COMMAND test_online_recovery)
 endif()

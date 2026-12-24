@@ -23,7 +23,8 @@ class MotionGate {
  public:
   explicit MotionGate(AdmissionPolicy policy) : policy_(policy) {}
 
-  bool admit(const MotionSample &sample, bool reset, bool paused) {
+  bool admit(const MotionSample &sample, bool reset, bool paused, bool *below_motion = nullptr) {
+    if (below_motion) *below_motion = false;
     ++received_;
     if (!std::isfinite(sample.x) || !std::isfinite(sample.y) || !std::isfinite(sample.yaw)) {
       return false;
@@ -44,6 +45,7 @@ class MotionGate {
     // Retain the installed version's translation tolerance; add angular motion.
     const bool moved = translation_squared >= .8 * std::pow(policy_.translation_metres, 2);
     if (!moved && rotation < policy_.rotation_radians) {
+      if (below_motion) *below_motion = true;
       return false;
     }
     reference_ = sample;

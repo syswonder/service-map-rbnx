@@ -323,6 +323,16 @@ def mapping_status_impl():
     return {"supported": True, **_slam_session().status()}
 
 
+@_slam_command
+def resume_mapping_review_impl(session_id, token, confirmed):
+    if confirmed is not True:
+        return {"ok": False, "detail": "Confirm the robot pose, scan alignment and map geometry."}
+    if (active_algo() != "slam_toolbox" or lifecycle.current().get("mode") != "mapping"
+            or checkpoint_restore_status_impl()["preview"]):
+        return {"ok": False, "detail": "No live SLAM mapping session to review."}
+    return _slam_session().resume_review(session_id, token)
+
+
 def checkpoint_impl():
     if active_algo() != "slam_toolbox":
         return {"ok": False, "detail": "checkpoints require slam_toolbox"}
@@ -611,6 +621,8 @@ def _localize_current_slam_graph():
         if pose is None:
             return {"ok": False, "detail": "cannot capture the current mapping pose"}
         with _SLAM_OPERATION:
+            if session.status().get("review_pending"):
+                return {"ok": False, "detail": "Confirm the live map in Mapping checkpoints or restore a trusted checkpoint before localization."}
             saved = session.store.create(session.status()["session_id"], session.capture,
                 metadata={**session._metadata,"base_map_id": lifecycle.current().get("map_id", "")},
                 reason="switch_to_localization",before_commit=session.check_health)
@@ -1784,7 +1796,14 @@ def get_mode_impl() -> dict:
     mode = str(lifecycle.current().get("mode") or "")
     if not mode:
         return {"ok": False, "mode": "", "detail": "mode not initialized yet"}
-    return {"ok": True, "mode": mode, "detail": ""}
+    detail = ""
+    if _SLAM_SESSION is not None and active_algo() == "slam_toolbox":
+        status = _SLAM_SESSION.status()
+        if status["state"] == "suspect":
+            detail = "suspect: " + status["error"]
+            if status.get("review_pending"):
+                detail += ". Checkpoints paused. Review the live map in Mapping checkpoints."
+    return {"ok": True, "mode": mode, "detail": detail}
 
 
 def get_pose_impl(timeout_s: float = 2.0) -> dict:

@@ -97,6 +97,13 @@ def regional_rebuild_environment(enabled):
     return {"LD_PRELOAD": preload}
 
 
+def mapping_executable():
+    executable = os.path.join(_PKG_DIR, "rbnx-build", "slam-graph-tool", "map_slam_mapping_node")
+    if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+        raise RuntimeError("Build the mapping adapter: bash scripts/build_slam_graph_tool.sh")
+    return executable
+
+
 def mapping_process_environment(regional, source_graph):
     """Handle sparse saved graphs in the SLAM process, not the scan/TF helpers."""
     if regional:
@@ -159,7 +166,7 @@ def _launch_setup(context, *args, **kwargs):
                             "-p", f"odom_frame:={odom_frame}", "-p", f"base_frame:={base_frame}",
                             *gate_args], name="slam_scan_gate", output="screen"),
         # The engine's grid goes through map_cover_robot, which publishes /map.
-        Node(package="slam_toolbox", executable="async_slam_toolbox_node",
+        Node(executable=mapping_executable(),
              name="slam_toolbox", output="screen", parameters=[slam_params],
              additional_env=rebuild_env,
              remappings=[("/map", "/slam_toolbox/map"),

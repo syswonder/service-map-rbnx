@@ -157,3 +157,27 @@ def test_runtime_scores_aligned_sensor_poses_and_exposes_batch_not_old_trend():
     assert out['verdict']=='ok' and out['evidence_samples']==3 and out['method']=='scan_time_batch'
     assert out['fit']==.8 and score.call_count==3
     assert all(c.args[2]==(5.,6.,1.) for c in score.call_args_list)
+
+
+@pytest.mark.parametrize("cutoff,expected", [
+    (99.95, [99.56, 99.73, 99.90]),
+    (99.60, [99.22, 99.39, 99.56]),
+    (99.40, [99.22, 99.39]),
+    (99.30, [99.22]),
+])
+def test_backfill_only_time_aligned_scans_inside_current_batch(cutoff, expected):
+    # 99.05 is fresh but outside the 0.8s batch. Duplicate stamps count once.
+    cache = [(3, NS(header=NS(stamp=stamp(t), frame_id='base_link')), 100.)
+             for t in [99.05, 99.22, 99.22, 99.39, 99.56, 99.73, 99.90]]
+    stack, buffer = aligned_setup(cache)
+
+    def lookup(**kwargs):
+        if kwargs['source_time'].nanoseconds > cutoff * 1e9:
+            raise RuntimeError('extrapolation into the future')
+        return transform()
+
+    with stack:
+        buffer.lookup_transform_full.side_effect = lookup
+        rows, reason, _ = webui._aligned_scan_evidence(3, 90.)
+    assert [row['source_stamp'] for row in rows] == pytest.approx(expected)
+    assert ('extrapolation' in reason) == (len(expected) < 2)

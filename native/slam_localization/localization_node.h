@@ -37,11 +37,15 @@ class LocalizationNode : public slam_toolbox::LocalizationSlamToolbox {
 
  protected:
   void laserCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan) override {
-    scan_header = scan->header;
     karto::Pose2 odometry;
     if (!pose_helper_->getOdomPose(odometry, scan->header.stamp)) {
       RCLCPP_WARN(get_logger(), "Scan has no odometry transform; skipping localization");
       return;
+    }
+    {
+      boost::mutex::scoped_lock map_lock(smapper_mutex_);
+      boost::mutex::scoped_lock tf_lock(map_to_odom_mutex_);
+      scan_header = scan->header;
     }
     auto *sensor = getLaser(scan);
     if (!sensor) {

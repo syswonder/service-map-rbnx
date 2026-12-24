@@ -427,7 +427,9 @@ def _subscribe_range_sensors(node) -> None:
             # subscriptions do -- see _ensure_subscriptions. Created here, not
             # lazily on the first lookup, or they are never serviced and every
             # transform lookup fails forever.
-            tf2_ros.TransformListener(_tf_buffer, node, spin_thread=False)
+            # Bound callback backlog for high-rate odometry. This only limits
+            # queued dynamic messages, not tf2 history or latched static TF.
+            tf2_ros.TransformListener(_tf_buffer, node, spin_thread=False, qos=20)
         except Exception as e:  # noqa: BLE001
             log.warning("webui overlay: tf2 unavailable, no range overlay: %s", e)
             _tf_buffer = None

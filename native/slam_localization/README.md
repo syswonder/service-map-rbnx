@@ -12,7 +12,7 @@ normalized heading change. The configured ROS parameters `minimum_travel_distanc
 the degree-returning Karto heading getter in 2.6.10. Time interval, throttle, pause, first scan/reset and
 five-callback warm-up behavior remain. Gate state belongs to each node.
 
-Candidate discovery, matching scores/search, optimization, map loading, ROS
+Initial linked candidate discovery, matching scores/search, optimization, map loading, ROS
 interfaces, subscription QoS and map redraw frequency stay upstream. The
 historical-chain assembly also handles sparse per-sensor StateIds as described
 below.
@@ -39,6 +39,20 @@ from a saved graph loads the same package-owned implementation only into the
 SLAM process. Fresh mapping loads no adapter. Pending regional rebuilds keep
 their existing region-specific adapter, whose traversal already uses actual
 index keys. Python scan/TF adapters and RTAB-Map receive no new preload.
+
+## Online recovery of disconnected saved scans
+
+The localization node snapshots the highest saved StateId per sensor after
+loading its pose graph. New scans must receive higher IDs. During synchronous
+Karto matching, a missing historical link permits a spatial search through
+that sensor's saved vertices in StateId order. Each recovered chain needs a
+normal-radius anchor and the configured minimum size. The support radius is
+at least 2.5 m. A successful recovery permits six further attempts while
+links exist but remain insufficient. An adequate saved chain clears this
+allowance. Recovery is linear in the number of saved vertices on fallback.
+Continued mapping and calls outside the localization scope retain the
+original traversal. Reload through loadPoseGraphByParams or start a new node
+when changing maps. Live graph replacement during matching is unsupported.
 
 ## Build and use
 

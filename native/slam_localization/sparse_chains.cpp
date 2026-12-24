@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "sparse_chains.h"
 #include <karto_sdk/Mapper.h>
+#include <algorithm>
 #include <iterator>
 #include <set>
 #include <stdexcept>
@@ -57,6 +58,56 @@ std::vector<LocalizedRangeScanVector> MapperGraph::FindNearChains(LocalizedRange
       result.push_back(std::move(chain));
     }
   }
+
+  auto *saved = mapping_slam::LocalizationScope::current;
+  if (!saved || saved->graph != this) return result;
+  const auto &sensor = input->GetSensorName();
+  auto found = saved->sensors.find(sensor.ToString());
+  if (found == saved->sensors.end()) return result;
+  auto &state = found->second;
+  if (input->GetStateId() <= state.last_saved) return result;
+  const auto historical = [&](auto *scan) {
+    return scan && scan->GetSensorName() == sensor && scan->GetStateId() <= state.last_saved;
+  };
+  const size_t minimum = std::max(1, m_pMapper->getParamLoopMatchMinimumChainSize());
+  for (const auto &chain : result) {
+    if (chain.size() >= minimum && std::all_of(chain.begin(), chain.end(), historical)) {
+      state.grace = 0;
+      return result;
+    }
+  }
+
+  const bool linked = std::any_of(candidates.begin(), candidates.end(), historical);
+  if (linked && !state.grace) return result;
+  if (linked) --state.grace;
+
+  // A wider radius supplies context only. Every recovered chain needs
+  // a saved scan inside the normal matching radius.
+  constexpr double support_metres = 2.5;
+  constexpr unsigned grace_calls = 6;
+  const double support = std::max(support_metres, radius);
+  const auto before = result.size();
+  bool anchored = false;
+  LocalizedRangeScanVector chain;
+  auto flush = [&]() {
+    if (anchored && chain.size() >= minimum) result.push_back(chain);
+    chain.clear();
+    anchored = false;
+  };
+  for (const auto &[id, vertex] : GetVertices().at(sensor)) {
+    if (id > state.last_saved) break;
+    auto *scan = vertex ? vertex->GetObject() : nullptr;
+    if (!scan) continue;
+    const double d2 = origin.SquaredDistance(scan->GetReferencePose(barycenter));
+    if (d2 < support * support - KT_TOLERANCE) {
+      anchored |= d2 < radius * radius - KT_TOLERANCE;
+      chain.push_back(scan);
+    } else {
+      flush();
+    }
+  }
+  flush();
+  if (!linked && result.size() > before) state.grace = grace_calls;
   return result;
 }
 }  // namespace karto

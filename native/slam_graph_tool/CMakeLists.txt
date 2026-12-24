@@ -110,3 +110,13 @@ if(BUILD_TESTING)
   set_tests_properties(localization_saved_chains_fixed PROPERTIES
     ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:slam_saved_graph_matching>")
 endif()
+
+if(BUILD_TESTING)
+  add_executable(test_online_recovery "${LOCALIZATION_SOURCE}/test_online_recovery.cpp" $<TARGET_OBJECTS:slam_sparse_chains>)
+  target_compile_features(test_online_recovery PRIVATE cxx_std_17)
+  target_include_directories(test_online_recovery PRIVATE ${EIGEN3_INCLUDE_DIRS})
+  ament_target_dependencies(test_online_recovery slam_toolbox)
+  target_link_options(test_online_recovery PRIVATE "-Wl,--export-dynamic-symbol=${SPARSE_CHAIN_SYMBOL}")
+  target_link_libraries(test_online_recovery ${KARTO_LIBRARY} ${Boost_LIBRARIES} tbb dl)
+  add_test(NAME localization_online_recovery COMMAND test_online_recovery)
+endif()

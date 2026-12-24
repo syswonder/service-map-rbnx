@@ -2,6 +2,7 @@
 #pragma once
 #include <slam_toolbox/slam_toolbox_localization.hpp>
 #include "motion_gate.h"
+#include "sparse_chains.h"
 #include <memory>
 
 namespace mapping_slam {
@@ -21,6 +22,19 @@ class LocalizationNode : public slam_toolbox::LocalizationSlamToolbox {
         minimum_time_interval_.nanoseconds(), throttle_scans_});
   }
 
+  void loadPoseGraphByParams() override {
+    LocalizationSlamToolbox::loadPoseGraphByParams();
+    boost::mutex::scoped_lock lock(smapper_mutex_);
+    saved_ = {};
+    auto *mapper = smapper_->getMapper();
+    auto *graph = mapper ? mapper->GetGraph() : nullptr;
+    if (!graph) return;
+    saved_.graph = graph;
+    for (const auto &[sensor, vertices] : graph->GetVertices()) {
+      if (!vertices.empty()) saved_.sensors[sensor.ToString()] = {vertices.rbegin()->first, 0};
+    }
+  }
+
  protected:
   void laserCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan) override {
     scan_header = scan->header;
@@ -38,10 +52,12 @@ class LocalizationNode : public slam_toolbox::LocalizationSlamToolbox {
         odometry.GetX(), odometry.GetY(), odometry.GetHeading()};
     if (gate_->admit(sample, first_measurement_, isPaused(toolbox_types::NEW_MEASUREMENTS))) {
       first_measurement_ = false;
+      LocalizationScope scope(saved_);
       addScan(sensor, scan, odometry);
     }
   }
  private:
+  SavedGraph saved_;
   std::unique_ptr<MotionGate> gate_;
 };
 }  // namespace mapping_slam
